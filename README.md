@@ -8,25 +8,26 @@ SENTINELS is a lightweight, native Linux process monitor and autonomous recovery
 
 ## Architecture
 
-              ┌─────────────────────────────┐
-              │     sentinel_daemon.sh      │
-              │  (Background Loop / Cron)   │
-              └──────────────┬──────────────┘
-                             │ triggers
-                             ▼
-              ┌─────────────────────────────┐
-              │         proc_mon.sh         │
-              │  Live Telemetry (top/proc)  │
-              └──────────────┬──────────────┘
-                             │
-      ┌──────────────────────┼──────────────────────┐
-      ▼                      ▼                      ▼
-[TIER 1: NORMAL]      [TIER 2: SUSPECT]     [TIER 3/4: CRITICAL]
-< 60% & Whitelisted   60-89% or /tmp,/shm   >= 90% CPU or MEM
-(Console status)      (Log to audit.log)    (Forensic Snapshot ->
-SIGTERM / SIGKILL ->
-Service Auto-Recovery)
-
+```text
+                  ┌─────────────────────────────┐
+                  │     sentinel_daemon.sh      │
+                  │  (Background Loop / Cron)   │
+                  └──────────────┬──────────────┘
+                                 │ triggers
+                                 ▼
+                  ┌─────────────────────────────┐
+                  │         proc_mon.sh         │
+                  │  Live Telemetry (top/proc)  │
+                  └──────────────┬──────────────┘
+                                 │
+          ┌──────────────────────┼──────────────────────┐
+          ▼                      ▼                      ▼
+   [TIER 1: NORMAL]      [TIER 2: SUSPECT]     [TIER 3/4: CRITICAL]
+   < 60% & Whitelisted   60-89% or /tmp,/shm   >= 90% CPU or MEM
+   (Console status)      (Log to audit.log)    (Forensic Snapshot ->
+                                                SIGTERM / SIGKILL ->
+                                                Service Auto-Recovery)
+```
 
 ---
 
