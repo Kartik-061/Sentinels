@@ -18,7 +18,8 @@ LOCK_FILE="$STATE_DIR/proc_mon.lock"
 
 AUDIT_LOG="$LOG_DIR/audit.log"
 REPORT_FILE="$LOG_DIR/incident_reports.txt"
-MAX_AUDIT_BYTES=5242880   # 5 MB rotation threshold
+MAX_LOG_BYTES=5242880        # 5 MB rotation threshold (audit.log & incident_reports.txt)
+HOT_THRESHOLD_SWEEPS=6       # Consecutive >=90% sweeps (~30s at 5s interval) before resource-only kill
 
 # --- CLI ARGUMENTS ---
 ENFORCE=0
@@ -42,25 +43,29 @@ done
 mkdir -p "$LOG_DIR" "$QUARANTINE_DIR" "$BASELINE_DIR" "$STATE_DIR"
 chmod 700 "$STATE_DIR" "$QUARANTINE_DIR" "$BASELINE_DIR" 2>/dev/null
 
-# Prevent overlapping sweeps via flock
+# Prevent overlapping sweeps via flock (FD 9)
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
     [ "$QUIET" -eq 0 ] && echo "[SENTINELS] Another sweep is already running; skipping."
     exit 0
 fi
 
-# ANSI Terminal Colors (console only — never written to audit.log)
+# ANSI Terminal Colors (console only — never written to logs)
 WHITE="\e[1;37m"
 YELLOW="\e[1;33m"
 RED="\e[1;31m"
 BLUE="\e[1;34m"
 RESET="\e[0m"
 
-# --- PROTECTION GATES (VERIFIED AGAINST /proc/<pid>/exe) ---
-TRUSTED_BIN_PREFIX="^(/usr/bin/|/usr/sbin/|/bin/|/sbin/|/usr/lib/|/usr/libexec/|/lib/|/lib64/)"
-WHITELIST="^(systemd|systemd-.*|init|openrc|runit|runsvdir|s6-.*|sshd|cron|crond|anacron|dbus-daemon|dbus-broker|polkitd|udisksd|upowerd|elogind|udevd|agetty|NetworkManager|wpa_supplicant|iwd|dhcpcd|dhclient|connmand|avahi-daemon|bluetoothd|cupsd|pulseaudio|pipewire|pipewire-pulse|wireplumber|jackd|Xorg|Xwayland|wayland|gdm|gdm3|sddm|lightdm|gnome-shell|plasmashell|kwin_x11|kwin_wayland|xfwm4|xfce4-session|xfce4-panel|cinnamon|mate-session|marco|lxqt-session|openbox|i3|sway|Hyprland|waybar|polybar|picom|mutter|dockerd|containerd|podman|snapd|flatpak|packagekitd|ps|awk|gawk|mawk|grep|sleep|renice|stat|readlink|free|nproc|tr|tail|mv|cat|flock)$"
-TRUSTED_EXE_PATHS="(/Steam/|/steamapps/|/Games/|/lutris/|/heroic/|/snap/|/var/lib/flatpak/|/\.local/share/flatpak/|/\.local/share/Steam/)"
-SAFE_DOTDIRS="(/\.venv/|/venv/|/\.python/|/\.local/|/\.config/|/\.cache/|/\.vscode|/\.nvm/|/\.cargo/|/\.rustup/|/\.pyenv/|/\.conda/|/\.nix-profile/|/\.mozilla/|/\.steam/|/\.var/app/|/\.oh-my-zsh/|/\.gnupg/|/\.npm/|/\.pnpm/|/\.poetry/|/\.uv/)"
+# --- PROTECTION GATES (ANCHORED & VERIFIED AGAINST /proc/<pid>/exe) ---
+TRUSTED_BIN_PREFIX='^(/usr/bin/|/usr/sbin/|/bin/|/sbin/|/usr/lib/|/usr/libexec/|/lib/|/lib64/)'
+WL_BASE='systemd|systemd-.*|init|openrc|runit|runsvdir|s6-.*|sshd|cron|crond|anacron|dbus-daemon|dbus-broker|polkitd|udisksd|upowerd|elogind|udevd|agetty|NetworkManager|wpa_supplicant|iwd|dhcpcd|dhclient|connmand|avahi-daemon|bluetoothd|cupsd|pulseaudio|pipewire|pipewire-pulse|wireplumber|jackd|Xorg|Xwayland|wayland|gdm|gdm3|sddm|lightdm|gnome-shell|plasmashell|kwin_x11|kwin_wayland|xfwm4|xfce4-session|xfce4-panel|cinnamon|mate-session|marco|lxqt-session|openbox|i3|sway|Hyprland|waybar|polybar|picom|mutter|dockerd|containerd|podman|snapd|flatpak|packagekitd|ps|awk|gawk|mawk|grep|sleep|renice|stat|readlink|free|nproc|tr|tail|mv|cat|flock'
+WL_EXTRA=''
+
+TP_BASE='/snap/|/opt/|/var/lib/flatpak/|/home/[^/]+/\.local/share/(Steam|flatpak)/|/home/[^/]+/\.steam/'
+TP_EXTRA=''
+
+SAFE_DOTDIRS='(/\.venv/|/venv/|/\.python/|/\.local/|/\.config/|/\.cache/|/\.vscode|/\.nvm/|/\.cargo/|/\.rustup/|/\.pyenv/|/\.conda/|/\.nix-profile/|/\.mozilla/|/\.steam/|/\.var/app/|/\.oh-my-zsh/|/\.gnupg/|/\.npm/|/\.pnpm/|/\.poetry/|/\.uv/)'
 
 # Safe Auto-Restart Allowlists (No eval)
 SYSTEMD_SERVICES=()
@@ -72,21 +77,26 @@ if [ -f "$CONF_FILE" ] && [ -O "$CONF_FILE" ]; then
         [[ "$ck" =~ ^[[:space:]]*# || -z "$ck" ]] && continue
         cv="${cv%\"}"; cv="${cv#\"}"
         case "$ck" in
-            EXTRA_WHITELIST)     [ -n "$cv" ] && WHITELIST="${WHITELIST%\$}|${cv})$" ;;
-            EXTRA_TRUSTED_PATHS) [ -n "$cv" ] && TRUSTED_EXE_PATHS="${TRUSTED_EXE_PATHS%)}|${cv})" ;;
+            EXTRA_WHITELIST)     [ -n "$cv" ] && WL_EXTRA="${WL_EXTRA:+${WL_EXTRA}|}${cv}" ;;
+            EXTRA_TRUSTED_PATHS) [ -n "$cv" ] && TP_EXTRA="${TP_EXTRA:+${TP_EXTRA}|}${cv}" ;;
             SYSTEMD_SERVICE)     [ -n "$cv" ] && SYSTEMD_SERVICES+=("$cv") ;;
             LOCAL_SERVICE)       [ -n "$cv" ] && LOCAL_SERVICES+=("$cv") ;;
         esac
     done < "$CONF_FILE"
 fi
 
-# Rotate audit.log if > 5 MB
-if [ -f "$AUDIT_LOG" ]; then
-    AUDIT_SIZE=$(stat -c%s "$AUDIT_LOG" 2>/dev/null || wc -c < "$AUDIT_LOG" 2>/dev/null || echo 0)
-    if [ "$AUDIT_SIZE" -gt "$MAX_AUDIT_BYTES" ]; then
-        mv "$AUDIT_LOG" "${AUDIT_LOG}.1" 2>/dev/null
+WHITELIST="^(${WL_BASE}${WL_EXTRA:+|${WL_EXTRA}})$"
+TRUSTED_EXE_PATHS="^(${TP_BASE}${TP_EXTRA:+|${TP_EXTRA}})"
+
+# Rotate audit.log and incident_reports.txt if > 5 MB
+for LOGF in "$AUDIT_LOG" "$REPORT_FILE"; do
+    if [ -f "$LOGF" ]; then
+        LSZ=$(stat -c%s "$LOGF" 2>/dev/null || wc -c < "$LOGF" 2>/dev/null || echo 0)
+        if [ "$LSZ" -gt "$MAX_LOG_BYTES" ]; then
+            mv "$LOGF" "${LOGF}.1" 2>/dev/null
+        fi
     fi
-fi
+done
 
 # Create shell RC baselines for D2 diff checks
 for RC_FILE in ".bashrc" ".zshrc" ".profile"; do
@@ -100,7 +110,7 @@ ANCESTOR_PIDS=" $$ "
 _APID=$$
 _DEPTH=0
 while [ -n "$_APID" ] && [ "$_APID" -gt 1 ] && [ "$_DEPTH" -lt 12 ]; do
-    if read -r _s < "/proc/$_APID/stat" 2>/dev/null; then
+    if { read -r _s < "/proc/$_APID/stat"; } 2>/dev/null; then
         _s=${_s##*) }
         set -- $_s
         _APID="$2"
@@ -124,20 +134,67 @@ get_mem_snapshot() {
     free -h 2>/dev/null || free -m 2>/dev/null || grep -E '^(MemTotal|MemFree|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo 2>/dev/null
 }
 
+# Every-sweep File-Integrity Check for persistence targets
+check_persistence_integrity() {
+    command -v sha256sum >/dev/null 2>&1 || return 0
+    local ts
+    ts=$(date '+%Y-%m-%d %H:%M:%S')
+    local target label hash_file cur_hash old_hash
+
+    for target in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.ssh/authorized_keys"; do
+        [ -f "$target" ] || continue
+        label=$(basename "$target")
+        hash_file="$STATE_DIR/fim_${label}.sha256"
+        cur_hash=$(sha256sum "$target" 2>/dev/null | awk '{print $1}')
+        if [ -f "$hash_file" ]; then
+            read -r old_hash < "$hash_file"
+            if [ -n "$cur_hash" ] && [ "$cur_hash" != "$old_hash" ]; then
+                echo -e "${YELLOW}[FIM]       Persistence file modified: $target${RESET}"
+                echo "[$ts] [FIM] Persistence file modified: $target (sha256 changed)" >> "$AUDIT_LOG"
+                printf "%s\n" "$cur_hash" > "$hash_file"
+            fi
+        else
+            printf "%s\n" "$cur_hash" > "$hash_file"
+        fi
+    done
+
+    if command -v crontab >/dev/null 2>&1; then
+        hash_file="$STATE_DIR/fim_crontab.sha256"
+        cur_hash=$(crontab -l 2>/dev/null | sha256sum | awk '{print $1}')
+        if [ -f "$hash_file" ]; then
+            read -r old_hash < "$hash_file"
+            if [ -n "$cur_hash" ] && [ "$cur_hash" != "$old_hash" ]; then
+                echo -e "${YELLOW}[FIM]       User crontab modified${RESET}"
+                echo "[$ts] [FIM] User crontab modified (sha256 changed)" >> "$AUDIT_LOG"
+                printf "%s\n" "$cur_hash" > "$hash_file"
+            fi
+        else
+            printf "%s\n" "$cur_hash" > "$hash_file"
+        fi
+    fi
+}
+
 # Safe state parser (never uses `source`)
 load_state() {
     local sf="$1" k v
-    PREV_TIER="NORMAL"; SUS_STREAK=0; CLEAN_STREAK=0; THROTTLED=0; SAVED_START=""
+    PREV_TIER="NORMAL"; SUS_STREAK=0; CLEAN_STREAK=0; HOT_STREAK=0; THROTTLED=0; SAVED_START=""
     [ -f "$sf" ] || return 0
     while IFS='=' read -r k v; do
         case "$k" in
-            PREV_TIER)    [[ "$v" =~ ^(NORMAL|SUSPECT|THROTTLE)$ ]] && PREV_TIER="$v" ;;
+            PREV_TIER)    [[ "$v" =~ ^(NORMAL|SUSPECT|THROTTLE|CRITICAL)$ ]] && PREV_TIER="$v" ;;
             SUS_STREAK)   [[ "$v" =~ ^[0-9]+$ ]] && SUS_STREAK="$v" ;;
             CLEAN_STREAK) [[ "$v" =~ ^[0-9]+$ ]] && CLEAN_STREAK="$v" ;;
+            HOT_STREAK)   [[ "$v" =~ ^[0-9]+$ ]] && HOT_STREAK="$v" ;;
             THROTTLED)    [[ "$v" =~ ^[01]$ ]] && THROTTLED="$v" ;;
             STARTTIME)    [[ "$v" =~ ^[0-9]+$ ]] && SAVED_START="$v" ;;
         esac
     done < "$sf"
+}
+
+save_state() {
+    local sf="$1" tier="$2" sus="$3" cln="$4" hot="$5" thr="$6" st="$7"
+    printf "PREV_TIER=%s\nSUS_STREAK=%d\nCLEAN_STREAK=%d\nHOT_STREAK=%d\nTHROTTLED=%d\nSTARTTIME=%s\n" \
+        "$tier" "$sus" "$cln" "$hot" "$thr" "$st" > "$sf"
 }
 
 # Verify PID has not been reused before sending any signal
@@ -154,9 +211,9 @@ trace_parent_chain() {
     local cur="$1" depth=0 chain="" pcomm s
     while [ -n "$cur" ] && [ "$cur" -gt 1 ] && [ "$depth" -lt 6 ]; do
         [ -r "/proc/$cur/stat" ] || break
-        read -r pcomm < "/proc/$cur/comm" 2>/dev/null || pcomm="unknown"
+        { read -r pcomm < "/proc/$cur/comm"; } 2>/dev/null || pcomm="unknown"
         chain+="${pcomm}(PID:${cur}) <- "
-        read -r s < "/proc/$cur/stat" 2>/dev/null || break
+        { read -r s < "/proc/$cur/stat"; } 2>/dev/null || break
         s=${s##*) }
         set -- $s
         cur="$2"
@@ -221,20 +278,23 @@ write_user_report() {
     } >> "$REPORT_FILE"
 }
 
-# --- TWO-SAMPLE /proc/<pid>/stat TELEMETRY ---
+# --- RUN PERSISTENCE FIM CHECK ---
+check_persistence_integrity
+
+# --- TWO-PASS FAST /proc/<pid>/stat SAMPLING ---
 CLK_TCK=$(getconf CLK_TCK 2>/dev/null || echo 100)
 PAGE_KB=$(( $(getconf PAGESIZE 2>/dev/null || echo 4096) / 1024 ))
 MEM_TOTAL_KB=$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 1)
 [ "${MEM_TOTAL_KB:-0}" -lt 1 ] && MEM_TOTAL_KB=1
-T1_MS=$(date +%s%3N)
 
 MODE_STR="DRY-RUN (pass --enforce to act)"
 [ "$ENFORCE" -eq 1 ] && MODE_STR="ENFORCE"
 [ "$QUIET" -eq 0 ] && echo -e "${BLUE}[SENTINELS] Sweep Started at $(date '+%Y-%m-%d %H:%M:%S') | Mode: $MODE_STR | Filter: $TARGET_FILTER${RESET}"
 
-declare -A TICKS1 START1
+declare -A TICKS1 START1 TICKS2 START2A PPID2 RSS2
 
-# Sample 1
+# Pass 1: fast reads only
+T1_MS=$(date +%s%3N)
 for pdir in /proc/[0-9]*; do
     pid=${pdir#/proc/}
     if { read -r s < "$pdir/stat"; } 2>/dev/null; then
@@ -246,26 +306,47 @@ for pdir in /proc/[0-9]*; do
 done
 
 sleep 0.5
+
+# Pass 2: fast reads only (prevents CPU inflation on busy systems)
 T2_MS=$(date +%s%3N)
 SAMPLE_MS=$(( T2_MS - T1_MS ))
 [ "$SAMPLE_MS" -lt 100 ] && SAMPLE_MS=500
 
-# Sample 2 & Evaluation
 for pdir in /proc/[0-9]*; do
-    PID=${pdir#/proc/}
+    pid=${pdir#/proc/}
+    if { read -r s < "$pdir/stat"; } 2>/dev/null; then
+        s=${s##*) }
+        set -- $s
+        PPID2[$pid]="$2"
+        TICKS2[$pid]=$(( ${12} + ${13} ))
+        START2A[$pid]="${20}"
+        RSS2[$pid]="${22}"
+    fi
+done
+
+# Pass 3: Evaluation & Scoring
+for PID in "${!TICKS2[@]}"; do
+    pdir="/proc/$PID"
+    [ -d "$pdir" ] || continue
     [[ "$ANCESTOR_PIDS" == *" $PID "* ]] && continue
 
-    # Read Sample 2 from /proc/$PID/stat
-    { read -r s < "$pdir/stat"; } 2>/dev/null || continue
-    s=${s##*) }
-    set -- $s
-    PPID_="$2"
-    TICKS2=$(( ${12} + ${13} ))
-    START2="${20}"
-    RSS_PAGES="${22}"
+    PPID_="${PPID2[$PID]}"
+    START2="${START2A[$PID]}"
+    RSS_PAGES="${RSS2[$PID]}"
 
-    # Read comm & cmdline
-    read -r COMM < "$pdir/comm" 2>/dev/null || continue
+    # Skip own child helper processes by PID (never by spoofable process name)
+    [ "$PPID_" = "$$" ] && continue
+
+    # Owner UID check: when unprivileged, only inspect and act on own processes
+    OWNER_UID=""
+    while read -r k v _; do
+        if [ "$k" = "Uid:" ]; then OWNER_UID="$v"; break; fi
+    done < "$pdir/status" 2>/dev/null
+    [ -z "$OWNER_UID" ] && continue
+    [ "$EUID" -ne 0 ] && [ "$OWNER_UID" != "$EUID" ] && continue
+
+    # Read comm, cmdline, and real executable path
+    { read -r COMM < "$pdir/comm"; } 2>/dev/null || continue
     ARGS=$(tr '\0' ' ' < "$pdir/cmdline" 2>/dev/null)
     ARGS="${ARGS% }"
     EXE_LINK=$(readlink "$pdir/exe" 2>/dev/null)
@@ -275,131 +356,133 @@ for pdir in /proc/[0-9]*; do
         continue
     fi
 
-    # Skip SENTINELS own helper scripts
-    if [[ "$COMM" == "proc_mon.sh" || "$COMM" == "sentinel_daemon.sh" ]]; then
-        continue
-    fi
-
     # Apply optional target filter
     if [ "$TARGET_FILTER" != "ALL" ] && [[ "$COMM" != *"$TARGET_FILTER"* ]] && [[ "$ARGS" != *"$TARGET_FILTER"* ]]; then
         continue
     fi
 
-    # Single-core %CPU delta (no core division) & %MEM
+    # Single-core %CPU delta (no core division) & process %MEM share
     CPU=0
     if [ -n "${TICKS1[$PID]}" ] && [ "${START1[$PID]}" = "$START2" ]; then
-        DELTA=$(( TICKS2 - TICKS1[$PID] ))
+        DELTA=$(( TICKS2[$PID] - TICKS1[$PID] ))
         [ "$DELTA" -gt 0 ] && CPU=$(( (DELTA * 100000) / (CLK_TCK * SAMPLE_MS) ))
     fi
     MEM=$(( (RSS_PAGES * PAGE_KB * 100) / MEM_TOTAL_KB ))
+    USER_NAME=$(stat -c '%U' "$pdir" 2>/dev/null || echo "$OWNER_UID")
 
-    # Owner UID & Username
-    OWNER_UID=""
-    while read -r k v _; do
-        if [ "$k" = "Uid:" ]; then OWNER_UID="$v"; break; fi
-    done < "$pdir/status" 2>/dev/null
-    USER_NAME=$(stat -c '%U' "$pdir" 2>/dev/null || echo "${OWNER_UID:-unknown}")
+    # Identity-Verified Protection Gate (temp dirs are NEVER trusted)
+    IS_TEMP=0
+    [[ "$EXE_LINK" =~ ^(/tmp/|/var/tmp/|/dev/shm/) ]] && IS_TEMP=1
 
-    # Identity-Verified Protection Gate (uses /proc/$PID/exe, not spoofable $COMM/$ARGS)
-    if { [[ "$EXE_LINK" =~ $TRUSTED_BIN_PREFIX ]] && [[ "$COMM" =~ $WHITELIST ]]; } || [[ "$EXE_LINK" =~ $TRUSTED_EXE_PATHS ]]; then
+    if [ "$IS_TEMP" -eq 0 ] && { { [[ "$EXE_LINK" =~ $TRUSTED_BIN_PREFIX ]] && [[ "$COMM" =~ $WHITELIST ]]; } || [[ "$EXE_LINK" =~ $TRUSTED_EXE_PATHS ]]; }; then
         [ "$QUIET" -eq 0 ] && echo -e "${WHITE}[NORMAL]    Score: 000 | PID: $PID | $COMM | CPU: ${CPU}% | MEM: ${MEM}% (Protected)${RESET}"
         continue
+    fi
+
+    # Load multi-sweep state (with PID-reuse reset)
+    STATE_FILE="$STATE_DIR/pid_$PID"
+    load_state "$STATE_FILE"
+    if [ -n "$SAVED_START" ] && [ "$SAVED_START" != "$START2" ]; then
+        PREV_TIER="NORMAL"; SUS_STREAK=0; CLEAN_STREAK=0; HOT_STREAK=0; THROTTLED=0
     fi
 
     # ==========================================================================
     # BEHAVIORAL SCORING (A1–E3 + /proc/$PID Telemetry)
     # ==========================================================================
     SCORE=0
+    NON_RES_SCORE=0
     CODES=""
     MANUAL_NOTE="No further user action required."
     FD_TARGETS=$(ls -l "$pdir/fd" 2>/dev/null)
 
     # --- CATEGORY A: Execution & Evasion ---
-    if [[ "$EXE_LINK" =~ ^(/tmp/|/var/tmp/|/dev/shm/) ]] || [[ "$ARGS" =~ (^|[[:space:]])(/tmp/|/var/tmp/|/dev/shm/) ]]; then
-        SCORE=$((SCORE + 40)); CODES+="A1:TempExec "
+    if [ "$IS_TEMP" -eq 1 ] || [[ "$ARGS" =~ (^|[[:space:]])(/tmp/|/var/tmp/|/dev/shm/) ]]; then
+        NON_RES_SCORE=$((NON_RES_SCORE + 40)); CODES+="A1:TempExec "
     fi
     if [[ "$ARGS" =~ /\.[a-zA-Z0-9_-]+/ ]] && [[ ! "$ARGS" =~ $SAFE_DOTDIRS ]]; then
-        SCORE=$((SCORE + 25)); CODES+="A2:HiddenDir "
+        NON_RES_SCORE=$((NON_RES_SCORE + 25)); CODES+="A2:HiddenDir "
     fi
     if [[ "$EXE_LINK" == *"(deleted)"* ]]; then
-        SCORE=$((SCORE + 35)); CODES+="A3:FilelessDeleted "
+        NON_RES_SCORE=$((NON_RES_SCORE + 35)); CODES+="A3:FilelessDeleted "
     fi
-    # Fixed A4: check $ARGS (not $COMM) for bracketed kernel-thread spoofing
     if [[ "$ARGS" == \[* ]] && [ -n "$EXE_LINK" ]; then
-        SCORE=$((SCORE + 50)); CODES+="A4:FakeKernelThread "
+        NON_RES_SCORE=$((NON_RES_SCORE + 50)); CODES+="A4:FakeKernelThread "
     fi
     if [[ "$ARGS" =~ (base64[[:space:]]+-d|xxd[[:space:]]+-r|openssl[[:space:]]+enc) ]]; then
-        SCORE=$((SCORE + 35)); CODES+="A5:Obfuscated "
+        NON_RES_SCORE=$((NON_RES_SCORE + 35)); CODES+="A5:Obfuscated "
     fi
 
     # --- CATEGORY B: Network & Remote C2 ---
     if [[ "$ARGS" =~ (/dev/tcp/|/dev/udp/|bash[[:space:]]+-i|sh[[:space:]]+-i|nc[[:space:]]+-e|ncat[[:space:]]+-e) ]]; then
-        SCORE=$((SCORE + 60)); CODES+="B1:ReverseShell "
+        NON_RES_SCORE=$((NON_RES_SCORE + 60)); CODES+="B1:ReverseShell "
         MANUAL_NOTE="Interactive reverse-shell pattern detected — inspect network sockets."
-    elif [[ "$EXE_LINK" =~ ^(/tmp/|/dev/shm/) ]] && [[ "$FD_TARGETS" == *"socket:["* ]]; then
-        SCORE=$((SCORE + 50)); CODES+="B1:CovertTempSocket "
+    elif [ "$IS_TEMP" -eq 1 ] && [[ "$FD_TARGETS" == *"socket:["* ]]; then
+        NON_RES_SCORE=$((NON_RES_SCORE + 50)); CODES+="B1:CovertTempSocket "
         MANUAL_NOTE="Socket opened from temporary directory — check outbound connections."
     fi
     if [[ "$ARGS" =~ (curl|wget)[[:space:]].*\|[[:space:]]*(sh|bash) ]]; then
-        SCORE=$((SCORE + 45)); CODES+="B2:PipedDownloader "
+        NON_RES_SCORE=$((NON_RES_SCORE + 45)); CODES+="B2:PipedDownloader "
     fi
     if [[ "$COMM" =~ ^(nmap|masscan|zmap|tcpdump)$ ]]; then
-        SCORE=$((SCORE + 35)); CODES+="B3:ReconSniffer "
+        NON_RES_SCORE=$((NON_RES_SCORE + 35)); CODES+="B3:ReconSniffer "
     fi
     if [[ "$ARGS" =~ (ssh[[:space:]]+-R|ssh[[:space:]]+-D|chisel|ngrok|socat) ]]; then
-        SCORE=$((SCORE + 40)); CODES+="B4:CovertTunnel "
+        NON_RES_SCORE=$((NON_RES_SCORE + 40)); CODES+="B4:CovertTunnel "
     fi
 
-    # --- CATEGORY C: Resource Hijacking (Single-Core Live Delta) ---
-    if [ "$CPU" -ge 90 ] || [ "$MEM" -ge 85 ]; then
-        SCORE=$((SCORE + 90)); CODES+="C1:CritResourceLoad "
-    elif [ "$CPU" -ge 60 ] || [ "$MEM" -ge 60 ]; then
-        SCORE=$((SCORE + 50)); CODES+="C2:ModResourceLoad "
-    fi
+    # --- CATEGORY C (Non-CPU signatures) ---
     if [[ "$ARGS" =~ (xmrig|stratum\+tcp|minerd|cpuminer) ]]; then
-        SCORE=$((SCORE + 50)); CODES+="C2:CryptoMiner "
+        NON_RES_SCORE=$((NON_RES_SCORE + 50)); CODES+="C2:CryptoMiner "
     fi
     if [[ "$ARGS" =~ (dd[[:space:]]+if=/dev/zero|yes[[:space:]]*\>) ]]; then
-        SCORE=$((SCORE + 45)); CODES+="C3:DiskFlood "
+        NON_RES_SCORE=$((NON_RES_SCORE + 45)); CODES+="C3:DiskFlood "
     fi
 
     # --- CATEGORY D: Persistence & PrivEsc ---
-    if [ "$PPID_" -eq 1 ] && [ "${OWNER_UID:-0}" -ne 0 ] && [[ ! "$EXE_LINK" =~ ^(/usr/|/bin/|/sbin/|/lib/|/snap/|/nix/store/) ]]; then
-        SCORE=$((SCORE + 15)); CODES+="D1:OrphanBgProc "
+    if [ "$PPID_" -eq 1 ] && [ "$OWNER_UID" -ne 0 ] && [[ ! "$EXE_LINK" =~ ^(/usr/|/bin/|/sbin/|/lib/|/snap/|/nix/store/) ]]; then
+        NON_RES_SCORE=$((NON_RES_SCORE + 15)); CODES+="D1:OrphanBgProc "
     fi
     if [[ "$ARGS" =~ (crontab|systemctl[[:space:]]+enable) ]] || { [[ "$ARGS" =~ (\.bashrc|\.zshrc|\.profile) ]] && [[ ! "$COMM" =~ ^(vim|vi|nvim|nano|less|more|cat|head|tail|grep|rg|code)$ ]]; }; then
-        SCORE=$((SCORE + 30)); CODES+="D2:PersistenceTamper "
+        NON_RES_SCORE=$((NON_RES_SCORE + 30)); CODES+="D2:PersistenceTamper "
         MANUAL_NOTE="Inspect shell RC files and user crontab for unauthorized startup entries."
     fi
     if [[ "$ARGS" =~ (perm[[:space:]]+-4000|perm[[:space:]]+/4000|linpeas|sudo[[:space:]]+-l|chmod[[:space:]]+\+s) ]]; then
-        SCORE=$((SCORE + 45)); CODES+="D3:PrivEscProbe "
+        NON_RES_SCORE=$((NON_RES_SCORE + 45)); CODES+="D3:PrivEscProbe "
     fi
 
     # --- CATEGORY E: Data Theft & Sabotage ---
     if { [[ "$ARGS" =~ (/etc/shadow|id_rsa|authorized_keys|Login\ Data) ]] || [[ "$FD_TARGETS" =~ (/etc/shadow|id_rsa|authorized_keys) ]]; } && [[ ! "$COMM" =~ ^(ssh|scp|sftp|ssh-add|ssh-agent)$ ]]; then
-        SCORE=$((SCORE + 50)); CODES+="E1:CredentialAccess "
+        NON_RES_SCORE=$((NON_RES_SCORE + 50)); CODES+="E1:CredentialAccess "
         MANUAL_NOTE="Sensitive credential/SSH file accessed — verify and rotate keys if unauthorized."
     fi
     if [[ "$ARGS" =~ (xinput|evtest|x11grab|arecord) ]]; then
-        SCORE=$((SCORE + 40)); CODES+="E2:SpywareCapture "
+        NON_RES_SCORE=$((NON_RES_SCORE + 40)); CODES+="E2:SpywareCapture "
     fi
     if [[ "$ARGS" =~ (tar[[:space:]].*/home/.*(/tmp/|/dev/shm/)|zip[[:space:]].*/home/.*(/tmp/|/dev/shm/)|shred[[:space:]]) ]]; then
-        SCORE=$((SCORE + 45)); CODES+="E3:DataStagingSabotage "
+        NON_RES_SCORE=$((NON_RES_SCORE + 45)); CODES+="E3:DataStagingSabotage "
     fi
 
-    # ==========================================================================
-    # MULTI-SWEEP STATE MEMORY (Safe Parser + Starttime Check)
-    # ==========================================================================
-    STATE_FILE="$STATE_DIR/pid_$PID"
-    load_state "$STATE_FILE"
-    if [ -n "$SAVED_START" ] && [ "$SAVED_START" != "$START2" ]; then
-        PREV_TIER="NORMAL"; SUS_STREAK=0; CLEAN_STREAK=0; THROTTLED=0
+    # --- CATEGORY C (Resource Hijacking with Sustained-Load Guard) ---
+    SCORE=$NON_RES_SCORE
+    if [ "$CPU" -ge 90 ] || [ "$MEM" -ge 85 ]; then
+        ((HOT_STREAK++))
+        if [ "$NON_RES_SCORE" -gt 0 ] || [ "$HOT_STREAK" -ge "$HOT_THRESHOLD_SWEEPS" ]; then
+            SCORE=$((SCORE + 90)); CODES+="C1:SustainedCritLoad(${HOT_STREAK}x) "
+        else
+            SCORE=$((SCORE + 70)); CODES+="C1:BurstLoad(${HOT_STREAK}/${HOT_THRESHOLD_SWEEPS}) "
+        fi
+    elif [ "$CPU" -ge 60 ] || [ "$MEM" -ge 60 ]; then
+        HOT_STREAK=0
+        SCORE=$((SCORE + 50)); CODES+="C2:ModResourceLoad "
+    else
+        HOT_STREAK=0
     fi
 
+    # Multi-sweep persistence bonus for non-resource suspicious processes
     if [ "$SCORE" -ge 40 ] && [ "$SCORE" -lt 90 ]; then
         ((SUS_STREAK++))
         CLEAN_STREAK=0
-        if [ "$SUS_STREAK" -ge 3 ]; then
+        if [ "$NON_RES_SCORE" -gt 0 ] && [ "$SUS_STREAK" -ge 3 ]; then
             SCORE=$((SCORE + 15))
             CODES+="PERSIST_3X "
         fi
@@ -419,16 +502,24 @@ for pdir in /proc/[0-9]*; do
         PARENT_CHAIN=$(trace_parent_chain "$PPID_")
         echo -e "${RED}[CRITICAL]  Score: $SCORE | PID: $PID | $COMM | CPU: ${CPU}% | MEM: ${MEM}% | Tags: $CODES${RESET}"
 
+        KILLED=0
         if [ "$ENFORCE" -eq 1 ]; then
             echo -e "${BLUE}[INTERVENE] Terminating PID $PID ($COMM) and capturing forensic snapshot...${RESET}"
             if verify_pid_starttime "$PID" "$START2"; then
                 kill -15 "$PID" 2>/dev/null
                 sleep 1
-                if verify_pid_starttime "$PID" "$START2" && kill -0 "$PID" 2>/dev/null; then
-                    kill -9 "$PID" 2>/dev/null
-                    KILL_MSG="Force-killed hung PID $PID ($COMM)"
+                if ! verify_pid_starttime "$PID" "$START2"; then
+                    KILL_MSG="Gracefully terminated PID $PID ($COMM) via SIGTERM"
+                    KILLED=1
                 else
-                    KILL_MSG="Gracefully terminated PID $PID ($COMM)"
+                    kill -9 "$PID" 2>/dev/null
+                    sleep 0.3
+                    if ! verify_pid_starttime "$PID" "$START2"; then
+                        KILL_MSG="Force-killed hung PID $PID ($COMM) via SIGKILL"
+                        KILLED=1
+                    else
+                        KILL_MSG="FAILED to terminate PID $PID ($COMM) — permission denied or uninterruptible"
+                    fi
                 fi
             else
                 KILL_MSG="Skipped kill: PID $PID exited or was reused before signal"
@@ -440,50 +531,58 @@ for pdir in /proc/[0-9]*; do
 
         reverse_side_effects "$ARGS" "$CODES" "$EXE_LINK"
 
-        {
-            echo "=================================================================="
-            echo "[$TIMESTAMP] [CRITICAL] Risk Score: $SCORE/100 (Mode: $MODE_STR)"
-            echo "Offender: $COMM (PID: $PID | PPID: $PPID_ | User: $USER_NAME) | Live CPU: ${CPU}% | MEM: ${MEM}%"
-            echo "Exe:      ${EXE_LINK:-N/A}"
-            echo "Parents:  ${PARENT_CHAIN:-None}"
-            echo "Tags:     $CODES"
-            echo "Command:  $ARGS"
-            echo "--- HARDWARE & MEMORY SNAPSHOT ---"
-            get_mem_snapshot
-            echo "--- TOP 5 RESOURCE CONSUMERS ---"
-            ps -eo pid,user,comm,%mem,%cpu --sort=-%cpu | head -n 6
-            echo "--- AUTOMATED INTERVENTION & ROLLBACK ---"
-            echo "[$TIMESTAMP] [INTERVENE] $KILL_MSG"
-            echo "[$TIMESTAMP] [ROLLBACK]  $ROLLBACK_SUMMARY"
-        } >> "$AUDIT_LOG"
+        # Log full snapshot once in dry-run (deduped), or always on enforce
+        if [ "$ENFORCE" -eq 1 ] || [ "$PREV_TIER" != "CRITICAL" ]; then
+            {
+                echo "=================================================================="
+                echo "[$TIMESTAMP] [CRITICAL] Risk Score: $SCORE/100 (Mode: $MODE_STR)"
+                echo "Offender: $COMM (PID: $PID | PPID: $PPID_ | User: $USER_NAME) | Live CPU: ${CPU}% | MEM: ${MEM}%"
+                echo "Exe:      ${EXE_LINK:-N/A}"
+                echo "Parents:  ${PARENT_CHAIN:-None}"
+                echo "Tags:     $CODES"
+                echo "Command:  $ARGS"
+                echo "--- HARDWARE & MEMORY SNAPSHOT ---"
+                get_mem_snapshot
+                echo "--- TOP 5 RESOURCE CONSUMERS ---"
+                ps -eo pid,user,comm,%mem,%cpu --sort=-%cpu | head -n 6
+                echo "--- AUTOMATED INTERVENTION & ROLLBACK ---"
+                echo "[$TIMESTAMP] [INTERVENE] $KILL_MSG"
+                echo "[$TIMESTAMP] [ROLLBACK]  $ROLLBACK_SUMMARY"
+            } >> "$AUDIT_LOG"
 
-        # Safe Auto-Restart (no eval; exact unit/script match)
-        if [ "$ENFORCE" -eq 1 ]; then
-            for UNIT in "${SYSTEMD_SERVICES[@]}"; do
-                if [[ "$COMM" == "$UNIT" ]]; then
-                    if sudo -n systemctl restart "$UNIT" 2>/dev/null; then
-                        echo -e "${BLUE}[RECOVERY]  Restarted systemd service: $UNIT${RESET}"
-                        echo "[$TIMESTAMP] [RECOVERY] Restarted systemd service: $UNIT" >> "$AUDIT_LOG"
+            # Safe Auto-Restart ONLY if the process was actually killed (closes FD 9!)
+            if [ "$ENFORCE" -eq 1 ] && [ "$KILLED" -eq 1 ]; then
+                for UNIT in "${SYSTEMD_SERVICES[@]}"; do
+                    if [[ "$COMM" == "$UNIT" ]]; then
+                        if sudo -n systemctl restart "$UNIT" 2>/dev/null; then
+                            echo -e "${BLUE}[RECOVERY]  Restarted systemd service: $UNIT${RESET}"
+                            echo "[$TIMESTAMP] [RECOVERY] Restarted systemd service: $UNIT" >> "$AUDIT_LOG"
+                        fi
                     fi
-                fi
-            done
-            for LOCAL_SVC in "${LOCAL_SERVICES[@]}"; do
-                if [[ "$ARGS" == *"$LOCAL_SVC"* ]] && [ -f "$BASE_DIR/$LOCAL_SVC" ]; then
-                    nohup python3 "$BASE_DIR/$LOCAL_SVC" --normal >/dev/null 2>&1 &
-                    NEW_PID=$!
-                    echo -e "${BLUE}[RECOVERY]  Auto-restarted local service: $LOCAL_SVC (New PID: $NEW_PID)${RESET}"
-                    echo "[$TIMESTAMP] [RECOVERY] Auto-restarted local service: $LOCAL_SVC (New PID: $NEW_PID)" >> "$AUDIT_LOG"
-                fi
-            done
+                done
+                for LOCAL_SVC in "${LOCAL_SERVICES[@]}"; do
+                    if [[ "$ARGS" == *"$LOCAL_SVC"* ]] && [ -f "$BASE_DIR/$LOCAL_SVC" ]; then
+                        nohup python3 "$BASE_DIR/$LOCAL_SVC" --normal 9>&- >/dev/null 2>&1 &
+                        NEW_PID=$!
+                        echo -e "${BLUE}[RECOVERY]  Auto-restarted local service: $LOCAL_SVC (New PID: $NEW_PID)${RESET}"
+                        echo "[$TIMESTAMP] [RECOVERY] Auto-restarted local service: $LOCAL_SVC (New PID: $NEW_PID)" >> "$AUDIT_LOG"
+                    fi
+                done
+            fi
+
+            echo "==================================================================" >> "$AUDIT_LOG"
+            write_user_report "$TIMESTAMP" "$PID" "$USER_NAME" "$COMM" "$ARGS" "$SCORE" "$CODES" "$KILL_MSG" "$ROLLBACK_SUMMARY" "$MANUAL_NOTE" "$PARENT_CHAIN"
         fi
 
-        echo "==================================================================" >> "$AUDIT_LOG"
-        write_user_report "$TIMESTAMP" "$PID" "$USER_NAME" "$COMM" "$ARGS" "$SCORE" "$CODES" "$KILL_MSG" "$ROLLBACK_SUMMARY" "$MANUAL_NOTE" "$PARENT_CHAIN"
-        rm -f "$STATE_FILE"
+        if [ "$ENFORCE" -eq 1 ] && [ "$KILLED" -eq 1 ]; then
+            rm -f "$STATE_FILE"
+        else
+            save_state "$STATE_FILE" "CRITICAL" "$SUS_STREAK" 0 "$HOT_STREAK" "$THROTTLED" "$START2"
+        fi
 
     elif [ "$SCORE" -ge 70 ]; then
         echo -e "${YELLOW}[THROTTLE]  Score: $SCORE | PID: $PID | $COMM | CPU: ${CPU}% | MEM: ${MEM}% | Tags: $CODES${RESET}"
-        if [ "$THROTTLED" -eq 0 ]; then
+        if [ "$THROTTLED" -eq 0 ] && [ "$PREV_TIER" != "THROTTLE" ]; then
             if [ "$ENFORCE" -eq 1 ] && verify_pid_starttime "$PID" "$START2"; then
                 renice +15 -p "$PID" >/dev/null 2>&1
                 THROTTLED=1
@@ -492,14 +591,14 @@ for pdir in /proc/[0-9]*; do
                 echo "[$TIMESTAMP] [DRY-RUN] [THROTTLE] PID $PID ($COMM) Score: $SCORE | Would apply renice +15 | Tags: $CODES" >> "$AUDIT_LOG"
             fi
         fi
-        printf "PREV_TIER=THROTTLE\nSUS_STREAK=%d\nCLEAN_STREAK=0\nTHROTTLED=%d\nSTARTTIME=%s\n" "$SUS_STREAK" "$THROTTLED" "$START2" > "$STATE_FILE"
+        save_state "$STATE_FILE" "THROTTLE" "$SUS_STREAK" 0 "$HOT_STREAK" "$THROTTLED" "$START2"
 
     elif [ "$SCORE" -ge 40 ]; then
         echo -e "${YELLOW}[SUSPECT]   Score: $SCORE | PID: $PID | $COMM | CPU: ${CPU}% | MEM: ${MEM}% | Tags: $CODES${RESET}"
         if [ "$PREV_TIER" = "NORMAL" ]; then
             echo "[$TIMESTAMP] [SUSPECT] PID $PID ($COMM) Score: $SCORE | Tags: $CODES | Cmd: $ARGS" >> "$AUDIT_LOG"
         fi
-        printf "PREV_TIER=SUSPECT\nSUS_STREAK=%d\nCLEAN_STREAK=0\nTHROTTLED=%d\nSTARTTIME=%s\n" "$SUS_STREAK" "$THROTTLED" "$START2" > "$STATE_FILE"
+        save_state "$STATE_FILE" "SUSPECT" "$SUS_STREAK" 0 "$HOT_STREAK" "$THROTTLED" "$START2"
 
     else
         if [ "$THROTTLED" -eq 1 ] && [ "$CLEAN_STREAK" -ge 3 ]; then
@@ -512,6 +611,6 @@ for pdir in /proc/[0-9]*; do
         else
             [ "$QUIET" -eq 0 ] && echo -e "${WHITE}[NORMAL]    Score: $SCORE | PID: $PID | $COMM | CPU: ${CPU}% | MEM: ${MEM}%${RESET}"
         fi
-        printf "PREV_TIER=NORMAL\nSUS_STREAK=0\nCLEAN_STREAK=%d\nTHROTTLED=%d\nSTARTTIME=%s\n" "$CLEAN_STREAK" "$THROTTLED" "$START2" > "$STATE_FILE"
+        save_state "$STATE_FILE" "NORMAL" 0 "$CLEAN_STREAK" 0 "$THROTTLED" "$START2"
     fi
 done

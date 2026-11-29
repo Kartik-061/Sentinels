@@ -57,7 +57,7 @@ def launch_tmp_threat():
 def launch_cpu_spike():
     """Tier 3 & 4 (Red + Blue): Unmanaged rogue process burning 100% CPU."""
     proc = subprocess.Popen(
-        [sys.executable, "-c", "while True: pass"],
+        [sys.executable, "-c", "import time; end=time.monotonic()+120\nwhile time.monotonic()<end: pass"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,

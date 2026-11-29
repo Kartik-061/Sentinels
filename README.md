@@ -2,9 +2,9 @@
 
 **Autonomous Linux Endpoint Detection, Behavioral Response (EDR) & Self-Healing Daemon**
 
-SENTINELS is a lightweight, native Linux Endpoint Detection and Response (EDR) system built in Bash using `/proc` kernel telemetry and standard OS utilities (`stat`, `readlink`, `ps`, `free`, `renice`, `kill`, `flock`, `cron`, `systemd`) for **Linux & Shell Programming (CSET-213)**. It samples real-time single-core process load and behavioral indicators, computes a cumulative risk score (0–100) across the A1–E3 threat matrix, logs forensic snapshots, and executes graduated containment and service recovery.
+SENTINELS is a lightweight, native Linux Endpoint Detection and Response (EDR) system built in Bash using `/proc` kernel telemetry and standard OS utilities (`stat`, `readlink`, `ps`, `free`, `renice`, `kill`, `flock`, `sha256sum`, `cron`, `systemd`) for **Linux & Shell Programming (CSET-213)**. It samples real-time single-core process load and behavioral indicators, computes a cumulative risk score (0–100) across the A1–E3 threat matrix, monitors persistence files via SHA-256 hashing, logs forensic snapshots, and executes graduated containment and service recovery.
 
-> **Safety & Scope:** SENTINELS runs in **dry-run mode by default** (logging all detections without modifying or killing processes). Pass `--enforce` to enable `renice`, `SIGTERM`/`SIGKILL`, quarantine, and auto-recovery. When run as an unprivileged user, it inspects and acts only on processes owned by that user.
+> **Safety & Scope:** SENTINELS runs in **dry-run mode by default** (logging detections without modifying or killing processes). Pass `--enforce` to enable `renice`, `SIGTERM`/`SIGKILL`, quarantine, and auto-recovery. When run as an unprivileged user (`EUID != 0`), it strictly filters to processes owned by that UID (`OWNER_UID == EUID`).
 
 ---
 
@@ -15,18 +15,21 @@ SENTINELS is a lightweight, native Linux Endpoint Detection and Response (EDR) s
                          │ triggers (--quiet [--enforce])
                          ▼
    ┌───────────────────────────────────────────────────────────┐
-   │  STAGE 1: TELEMETRY & IDENTITY GATE (proc_mon.sh)         │
-   │  • flock single-instance lock + private chmod 700 .state/ │
-   │  • Two-sample /proc/<pid>/stat delta (live 1-core %CPU)   │
-   │  • Skips self, ancestor chain & kernel threads (no /exe)  │
-   │  • Identity verified via /proc/<pid>/exe + owner UID      │
+   │  STAGE 1: TELEMETRY, FIM & IDENTITY GATE (proc_mon.sh)    │
+   │  • flock single-instance lock (FD 9) + chmod 700 .state/  │
+   │  • Every-sweep SHA-256 FIM on ~/.bashrc, ~/.profile,      │
+   │    ~/.ssh/authorized_keys, and crontab -l                 │
+   │  • Two-pass fast /proc/<pid>/stat sampling (live 1-core)  │
+   │  • Owner UID filter + anchored /proc/<pid>/exe gate       │
+   │    (temp dirs /tmp, /var/tmp, /dev/shm never trusted)     │
    └─────────────────────────────┬─────────────────────────────┘
-                                 │ unprotected processes
+                                 │ unprotected user processes
                                  ▼
    ┌───────────────────────────────────────────────────────────┐
    │  STAGE 2: BEHAVIORAL SCORING (0–100 across A1–E3)         │
    │  • Inspects /proc/<pid>/cmdline, /exe, /fd, and PPID      │
-   │  • Safe key=value multi-sweep state (+15 PERSIST_3X)      │
+   │  • Safe key=value state: sustained-load counter (6x hot)  │
+   │    and persistence escalation (+15 PERSIST_3X)            │
    └─────────────────────────────┬─────────────────────────────┘
                                  │
         ┌────────────────────────┼────────────────────────┐
@@ -35,8 +38,9 @@ SENTINELS is a lightweight, native Linux Endpoint Detection and Response (EDR) s
    • Observe only         • 40–69: Log once          • Forensic snapshot
    • Auto-unthrottle      • 70–89: renice +15        • Verify starttime ->
      after 3 clean          (if --enforce)             SIGTERM / SIGKILL
-     sweeps                                          • Log parent chain
-                                                     • Quarantine / Recover
+     sweeps               • Burst CPU >=90% stays    • Log parent chain
+                            throttled until 6        • Quarantine / Recover
+                            consecutive hot sweeps     (FD 9 closed)
                                                      • User Incident Report
 ```
 
@@ -47,9 +51,9 @@ SENTINELS is a lightweight, native Linux Endpoint Detection and Response (EDR) s
 | Tier | Score | Status | Automated Action (`--enforce` required for active response) |
 | :--- | :--- | :--- | :--- |
 | **Tier 1** | `0–39` | `[NORMAL]` | Observe only; restores priority (`renice 0`) after 3 clean sweeps if previously throttled |
-| **Tier 2** | `40–69` | `[SUSPECT]` | Deduplicated alert logged to `logs/audit.log`; processes persisting 3+ sweeps receive `+15` (`PERSIST_3X`) |
-| **Tier 3** | `70–89` | `[THROTTLE]` | Soft containment (`renice +15`) to starve CPU cycles without destroying unsaved work |
-| **Tier 4** | `90–100` | `[CRITICAL]` / `[INTERVENE]` | Captures hardware snapshot & ancestor chain, verifies PID `starttime`, terminates (`SIGTERM` → `SIGKILL`), quarantines `/tmp` drops, restarts allowlisted services, and writes an Incident Report |
+| **Tier 2** | `40–69` | `[SUSPECT]` | Deduplicated alert logged to `logs/audit.log`; non-resource suspects persisting 3+ sweeps receive `+15` (`PERSIST_3X`) |
+| **Tier 3** | `70–89` | `[THROTTLE]` | Soft containment (`renice +15`); resource-only spikes (`>= 90%`) stay in Tier 3 until 6 consecutive hot sweeps (~30s at 5s interval) |
+| **Tier 4** | `90–100` | `[CRITICAL]` / `[INTERVENE]` | Captures hardware snapshot & ancestor chain, verifies PID `starttime`, terminates (`SIGTERM` → `SIGKILL`), quarantines `/tmp` drops, restarts allowlisted services only if termination succeeded, and writes an Incident Report |
 
 ---
 
@@ -66,11 +70,11 @@ SENTINELS is a lightweight, native Linux Endpoint Detection and Response (EDR) s
 | | `B2` | Piped Remote Downloader | `curl` or `wget` piped directly into `sh` / `bash` | `+45` |
 | | `B3` | Recon / Sniffing | Process matches `nmap`, `masscan`, `zmap`, or `tcpdump` | `+35` |
 | | `B4` | Covert Tunnel / Proxy | Matches `ssh -R`, `ssh -D`, `chisel`, `ngrok`, or `socat` | `+40` |
-| **C: Resource Hijacking** | `C1` | Critical Resource Load | Live single-core CPU `>= 90%` or system RAM `>= 85%` | `+90` |
+| **C: Resource Hijacking** | `C1` | Sustained Critical Load | Live 1-core CPU `>= 90%` or process RSS share `>= 85%` (burst: `+70`; 6x sustained or paired with another tag: `+90`) | `+70` / `+90` |
 | | `C2` | Moderate Load / Miner | Live CPU/MEM `60%–89%` (`+50`) or `xmrig`/`stratum+tcp` (`+50`) | `+50` |
 | | `C3` | Disk Flooding | Matches `dd if=/dev/zero` or `yes >` | `+45` |
 | **D: Persistence & PrivEsc** | `D1` | Orphaned Background Proc | `PPID == 1`, non-root, executing outside system/package paths | `+15` |
-| | `D2` | Persistence Tampering | `crontab`, `systemctl enable`, or non-editor access to shell RC files | `+30` |
+| | `D2` | Persistence Tampering | `crontab`, `systemctl enable`, non-editor shell RC access, plus every-sweep SHA-256 FIM alerts | `+30` |
 | | `D3` | PrivEsc Probing | `perm -4000`, `linpeas`, `sudo -l`, or `chmod +s` | `+45` |
 | **E: Data Theft & Sabotage** | `E1` | Credential Access | Non-SSH access to `/etc/shadow`, `id_rsa`, `authorized_keys`, or `Login Data` | `+50` |
 | | `E2` | Spyware Capture | Invokes `xinput`, `evtest`, `x11grab`, or `arecord` | `+40` |
@@ -80,26 +84,27 @@ SENTINELS is a lightweight, native Linux Endpoint Detection and Response (EDR) s
 
 ## Key Hardening & Engineering Highlights
 
-* **Real-Time `/proc` Telemetry:** Computes single-core `%CPU` from a two-sample `/proc/<pid>/stat` tick delta over measured wall-clock milliseconds instead of `ps` lifetime averages or core-divided metrics.
-* **PID-Reuse Protection:** Re-verifies field 20 (`starttime`) of `/proc/<pid>/stat` immediately before sending `renice`, `SIGTERM`, or `SIGKILL`.
-* **Spoof-Resistant Whitelisting:** Verifies trusted binaries against `/proc/<pid>/exe` paths rather than process-controlled `$COMM` or `$ARGS` strings.
-* **Zero `eval` & Zero `source` of Runtime State:** State files live in a private `chmod 700` `.state/` directory and are parsed strictly as `key=value` pairs; service recovery uses explicit allowlists (`SYSTEMD_SERVICES` / `LOCAL_SERVICES`) instead of `eval`.
-* **Safe Forensics:** Logs the full parent process chain (`trace_parent_chain`) without killing ancestor shells/IDEs, strips ANSI escape codes from log files, rotates logs at 5 MB, and prevents overlapping sweeps with `flock`.
+* **Two-Pass Fast `/proc` Telemetry:** Captures all `/proc/<pid>/stat` ticks in two tight read-only passes bracketed by `T1_MS`/`T2_MS` before scoring, eliminating sweep-duration CPU inflation on busy hosts.
+* **Sustained-Load Guard:** Short CPU bursts (compiles, scripts) are throttled (`+70`) rather than killed immediately; resource-only processes escalate to `CRITICAL` (`+90`) only after 6 consecutive hot sweeps (~30s).
+* **PID-Reuse & Honest Kill Verification:** Re-verifies `/proc/<pid>/stat` field 20 (`starttime`) before every signal and after `SIGTERM`/`SIGKILL`; auto-recovery runs only when termination actually succeeds and closes FD 9 (`9>&-`) so respawned workers never hold the `flock` lock.
+* **Spoof-Resistant Whitelisting:** Anchors trusted paths to `^`, excludes `/tmp/`, `/var/tmp/`, and `/dev/shm/` from ever passing the protection gate, skips own helper children by `PPID == $$`, and enforces `OWNER_UID == EUID` when non-root.
+* **Zero `eval` & Zero `source` of Runtime State:** State files live in a private `chmod 700` `.state/` directory parsed strictly as `key=value`; `audit.log`, `incident_reports.txt`, and `daemon.log` all strip ANSI codes and rotate at 5 MB.
 
 ---
 
-## Verified Test Results
+## Measured Test Results
 
-Measured on Linux (GitHub Codespaces, Bash 5.2, unprivileged user) on the `fix/canonical-edr` build:
+Measured on Linux (GitHub Codespaces, Bash 5.2, unprivileged user) on the `fix/hardening-v2` build (5 consecutive runs per scenario where applicable):
 
-| Scenario | Mode | Expected Tier | Measured Score & Tags | Detection Time | Outcome |
+| Scenario | Mode | Expected Tier | Measured Score & Tags | Sweep Time (`min / mean / max`) | Outcome |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **CPU Spinner** (`demo_attack.py --cpu`) | Dry-Run | Tier 4 (`CRITICAL`) | `90` (`C1:CritResourceLoad`) | `0.63s` | Logged forensic snapshot; dry-run preserved process |
-| **Hijacked Service** (`demo_attack.py --hijack`) | `--enforce` | Tier 4 + Recovery | `90` (`C1:CritResourceLoad`) | `< 1.0s` | Terminated PID `7737`; auto-respawned healthy PID `7882` (`--normal`) |
-| **`/tmp` Execution** (`demo_attack.py --tmp`) | Dry-Run | Tier 2 (`SUSPECT`) | `55` (`A1:TempExec`, `D1:OrphanBgProc`) | `0.58s` | Flagged and logged to `logs/audit.log` |
-| **Reverse Shell String** (localhost safe test) | Dry-Run | Tier 2 (`SUSPECT`) | `60` (`B1:ReverseShell`) | `0.60s` | Flagged `bash` PID `11015` without killing |
-| **Deleted-Binary Process** (`/tmp/ghost_bin`) | Dry-Run | Tier 3 (`THROTTLE`) | `75` (`A1:TempExec`, `A3:FilelessDeleted`) | `0.60s` | Detected `(deleted)` `/proc/<pid>/exe` link |
-| **Benign Dev Workload** (VS Code, Node, Python, shells) | Dry-Run (`--quiet`) | Tier 1 (`NORMAL`) | `0` alerts | `~0.60s` | **0 false positives** across all active processes |
+| **CPU Spinner** (`demo_attack.py --cpu`, 120s timeout) | Dry-Run | Tier 3 → Tier 4 (sweep 6) | `70` (`BurstLoad 5/6`) → `90` (`SustainedCritLoad 6x`) | `597 / 602 / 615 ms` | Throttled sweeps 1–5; escalated to `CRITICAL` on sweep 6 |
+| **Hijacked Service** (`demo_attack.py --hijack`) | `--enforce` | Tier 4 + Recovery | `90` (`SustainedCritLoad 6x`) | 6 sweeps | Terminated PID `10047`; respawned healthy PID `10589` (`--normal`); post-recovery lock check passed |
+| **`/tmp` Execution** (`demo_attack.py --tmp`) | Dry-Run | Tier 2 → Tier 3 (`PERSIST_3X`) | `55` → `70` (`A1`, `D1`, `PERSIST_3X`) | `586 / 590 / 599 ms` | Flagged and escalated after 3 sweeps |
+| **Reverse Shell String** (localhost safe test) | Dry-Run | Tier 2 → Tier 3 (`PERSIST_3X`) | `60` → `75` (`B1:ReverseShell`, `PERSIST_3X`) | `592 / 592 / 594 ms` | Flagged `bash` PID `8374` without killing |
+| **Deleted-Binary Process** (`/tmp/ghost_bin`) | Dry-Run | Tier 3 → Tier 4 (`PERSIST_3X`) | `75` → `90` (`A1`, `A3`, `PERSIST_3X`) | `597 / 614 / 629 ms` | Detected `(deleted)` exe + logged full parent chain |
+| **Whitelist Evasion** (`/tmp/Games/sneaky_bin`) | Dry-Run | Tier 2 (`SUSPECT`) | `40` (`A1:TempExec`) | `< 600 ms` | Temp path blocked from passing `TRUSTED_EXE_PATHS` |
+| **Benign Dev Workload** (idle VS Code Server, Node, Python, Bash — single `--quiet` sweep) | Dry-Run | Tier 1 (`NORMAL`) | `0` alerts | `~590 ms` | **0 false positives** (for heavier desktop/compile testing, run a 10-min `--enforce` soak test in a VM) |
 
 ---
 
@@ -107,15 +112,15 @@ Measured on Linux (GitHub Codespaces, Bash 5.2, unprivileged user) on the `fix/c
 
 ```text
 sentinels/
-├── proc_mon.sh            # Core /proc telemetry, A1–E3 scorer, containment & recovery engine
+├── proc_mon.sh            # Core /proc telemetry, FIM, A1–E3 scorer, containment & recovery
 ├── sentinel_daemon.sh     # Daemon controller (start/stop/status/cron/foreground) + log rotation
-├── sentinels.service      # Portable systemd unit template
+├── sentinels.service      # Portable systemd unit template (do not enable PrivateTmp=)
 ├── install_service.sh     # Auto-installer that populates user/path for systemd hosts
 ├── sentinels.conf.example # Safe key=value local override template
-├── critical_worker.py     # Simulated managed service (--normal / --rogue)
+├── critical_worker.py     # Simulated managed service (--normal / --rogue with 120s timeout)
 ├── demo_attack.py         # Controlled threat simulator (--tmp / --cpu / --hijack / --all)
 ├── logs/                  # Runtime logs (audit.log, daemon.log, incident_reports.txt) [gitignored]
-├── .state/                # Private (chmod 700) per-PID sweep memory & flock file [gitignored]
+├── .state/                # Private (chmod 700) per-PID state, FIM hashes & flock file [gitignored]
 └── quarantine/            # Isolated payloads (chmod 000) [gitignored]
 ```
 
@@ -124,7 +129,7 @@ sentinels/
 ## Quick Start
 
 ```bash
-git clone [https://github.com/proxCyy/sentinels.git](https://github.com/proxCyy/sentinels.git)
+git clone [https://github.com/notproxyy/sentinels.git](https://github.com/notproxyy/sentinels.git)
 cd sentinels
 chmod +x proc_mon.sh sentinel_daemon.sh install_service.sh critical_worker.py demo_attack.py
 
@@ -143,7 +148,7 @@ chmod +x proc_mon.sh sentinel_daemon.sh install_service.sh critical_worker.py de
 ./sentinel_daemon.sh install-cron       # 60-second crontab (dry-run)
 ./sentinel_daemon.sh remove-cron
 
-# 4. Optional systemd installation (full Linux hosts)
+# 4. Optional systemd installation (full Linux hosts; defaults to dry-run)
 sudo ./install_service.sh
 ```
 
@@ -157,8 +162,8 @@ sudo ./install_service.sh
 
 ## Contributors
 
-* **Kartikya Motwani**
-* **Pratyaksh Mishra**
+* **Kartikya Motwani** (`Kartik-061`)
+* **Pratyaksh Mishra** (`notproxyy`)
 * **Vaibhav Rawat**
 
 *School of Computer Science Engineering & Technology, Bennett University — CSET-213 (Linux & Shell Programming)*
