@@ -22,10 +22,12 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--normal", action="store_true", help="Run in healthy low-CPU mode")
     group.add_argument("--rogue", action="store_true", help="Simulate runaway 100%% CPU anomaly")
+    parser.add_argument("--timeout", type=int, default=120, help="Auto-exit timeout in seconds for --rogue (default: 120)")
     args = parser.parse_args()
 
     if args.rogue:
-        while True:
+        end = time.monotonic() + args.timeout
+        while time.monotonic() < end:
             pass
     else:
         while True:
