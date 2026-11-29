@@ -1,2 +1,4 @@
 logs/
+quarantine/
 *.tmp
+.bashrc.sentinels.bak
