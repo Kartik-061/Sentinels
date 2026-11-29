@@ -1,0 +1,28 @@
+# ==============================================================================
+# SENTINELS EDR - Optional Local Machine Configuration
+# ==============================================================================
+# Copy this file to 'sentinels.conf' in the repo root (gitignored) to customize
+# locally. Parsed strictly as key=value pairs (no shell execution / no eval).
+
+# ------------------------------------------------------------------------------
+# 1. EXTRA WHITELISTED PROCESS NAMES (Exact $COMM regex, pipe-separated)
+# ------------------------------------------------------------------------------
+# Verified against trusted binary paths (/usr/bin, /bin, etc.) in /proc/<pid>/exe.
+# Example: EXTRA_WHITELIST="ollama|blender|obs|postgres|mongod"
+EXTRA_WHITELIST="ollama|my_custom_app"
+
+# ------------------------------------------------------------------------------
+# 2. EXTRA TRUSTED DIRECTORIES (Regex matched against /proc/<pid>/exe)
+# ------------------------------------------------------------------------------
+# Processes whose real executable path matches these patterns stay at Score 0.
+# Example: EXTRA_TRUSTED_PATHS="/mnt/my_games/|/opt/my_company_tools/"
+EXTRA_TRUSTED_PATHS="/mnt/my_games/"
+
+# ------------------------------------------------------------------------------
+# 3. CRITICAL SERVICES TO AUTO-RESTART ON INTERVENTION (No eval)
+# ------------------------------------------------------------------------------
+# Exact systemd unit name restarted via `sudo -n systemctl restart` (repeatable):
+# SYSTEMD_SERVICE="nginx"
+
+# Local Python script in the repo root respawned in --normal mode (repeatable):
+LOCAL_SERVICE="critical_worker.py"
