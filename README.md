@@ -162,8 +162,10 @@ sudo ./install_service.sh
 
 ## Contributors
 
+## Contributors
+
 * **Kartikya Motwani** (`Kartik-061`)
-* **Pratyaksh Mishra** (`notproxyy`)
-* **Vaibhav Rawat**
+* **Vaibhav Rawat** (`notproxyy`)
+* **Pratyaksh Mishra** (`drath1400`)
 
 *School of Computer Science Engineering & Technology, Bennett University — CSET-213 (Linux & Shell Programming)*
