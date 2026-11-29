@@ -4,7 +4,7 @@
 BASE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_FILE="$BASE_DIR/logs/audit.log"
 TARGET_FILTER="${1:-ALL}"   # Pass process name as $1 (e.g., ./proc_mon.sh python3) or default to ALL
-SUS_THRESHOLD=60            # 60% - 89% (single-core %CPU or %MEM) triggers Yellow (Suspicious)
+SUS_THRESHOLD=60            # 60% - 89% triggers Yellow (Suspicious)
 CRIT_THRESHOLD=90           # >= 90% triggers Red (Critical) + Blue (Intervention)
 
 # ANSI Color Codes for Terminal Output
@@ -15,20 +15,24 @@ BLUE="\e[1;34m"
 RESET="\e[0m"
 
 # Protected OS & Gaming Whitelist (Never killed, always classified Normal)
-WHITELIST="^(systemd|init|kthreadd|rcu_sched|migration|watchdog|sshd|cron|Xorg|wayland|gnome-shell|plasmashell|dbus-daemon|NetworkManager|pulseaudio|pipewire|proc_mon\.sh|sentinel_daemon\.sh|top|ps|awk|grep|sleep|steam|steamwebhelper|wine|wine64|wineserver|proton|lutris|heroic)$"
+WHITELIST="^(systemd|init|kthreadd|rcu_sched|migration|watchdog|sshd|cron|Xorg|wayland|gnome-shell|plasmashell|dbus-daemon|NetworkManager|pulseaudio|pipewire|top|ps|awk|grep|sleep|steam|steamwebhelper|wine|wine64|wineserver|proton|lutris|heroic)$"
 TRUSTED_PATHS="(/Steam/|/steamapps/|/Games/|/lutris/|/heroic/)"
 
-# Optional: Critical systemd services to auto-restart if killed (service names only — no eval)
-CRITICAL_SERVICES=(
+# Safe Auto-Restart Lists (No eval)
+# 1. Systemd services (for full Linux hosts like Parrot/Ubuntu)
+SYSTEMD_SERVICES=(
     # Example: "nginx"
+)
+# 2. Local Python services inside $BASE_DIR (works in Codespaces & full Linux for live demos)
+LOCAL_SERVICES=(
+    "critical_worker.py"
 )
 
 mkdir -p "$BASE_DIR/logs"
 
 echo -e "${BLUE}[SENTINELS] Live Scan Started at $(date '+%Y-%m-%d %H:%M:%S') | Mode: $TARGET_FILTER${RESET}"
 
-# Capture live interval telemetry using top (2nd iteration = real-time delta, not lifetime average)
-# LC_ALL=C enforces '.' decimals; HOME=/tmp ignores custom ~/.toprc column layouts
+# Capture live interval telemetry using top (2nd iteration = real-time delta)
 LC_ALL=C HOME=/tmp top -b -n 2 -d 0.5 -w 512 -c | awk '
     $1 == "PID" { block++; next }
     block == 2 && $1 ~ /^[0-9]+$/ {
@@ -44,25 +48,29 @@ LC_ALL=C HOME=/tmp top -b -n 2 -d 0.5 -w 512 -c | awk '
         continue
     fi
 
-    # 2. Read exact process name from /proc without forking; skip if process already exited
+    # 2. Read exact process name from /proc; skip if exited or if it's SENTINELS itself
     if [ -r "/proc/$PID/comm" ]; then
         read -r COMM < "/proc/$PID/comm"
     else
         continue
     fi
 
-    # 3. If user passed a specific target filter, skip non-matching processes
+    if [[ "$COMM" == "proc_mon.sh" ]] || [[ "$COMM" == "sentinel_daemon.sh" ]]; then
+        continue
+    fi
+
+    # 3. Apply optional target filter
     if [ "$TARGET_FILTER" != "ALL" ] && [[ "$COMM" != *"$TARGET_FILTER"* ]] && [[ "$ARGS" != *"$TARGET_FILTER"* ]]; then
         continue
     fi
 
-    # 4. Pure Bash integer truncation (zero subshells, no core division so single-core spikes trigger)
+    # 4. Pure Bash integer truncation (zero subshell overhead)
     CPU="${CPU_RAW%.*}"
     MEM="${MEM_RAW%.*}"
     [[ "$CPU" =~ ^[0-9]+$ ]] || CPU=0
     [[ "$MEM" =~ ^[0-9]+$ ]] || MEM=0
 
-    # 5. Check Whitelist & Trusted Game Directories -> WHITE (Normal)
+    # 5. Check Whitelist & Trusted Directories -> WHITE (Normal)
     if [[ "$COMM" =~ $WHITELIST ]] || [[ "$ARGS" =~ $TRUSTED_PATHS ]]; then
         echo -e "${WHITE}[NORMAL]    PID: $PID | $COMM | CPU: ${CPU}% | MEM: ${MEM}% (Protected)${RESET}"
         continue
@@ -96,18 +104,29 @@ LC_ALL=C HOME=/tmp top -b -n 2 -d 0.5 -w 512 -c | awk '
             echo "[$TIMESTAMP] [INTERVENE] Gracefully terminated PID $PID ($COMM)." >> "$LOG_FILE"
         fi
 
-        # Safe auto-restart for whitelisted systemd services (no eval; -n avoids password hang in cron)
-        for SVC_NAME in "${CRITICAL_SERVICES[@]}"; do
+        # Safe Auto-Restart 1: Systemd Services
+        for SVC_NAME in "${SYSTEMD_SERVICES[@]}"; do
             if [[ "$COMM" == "$SVC_NAME" ]] || [[ "$ARGS" == *"$SVC_NAME"* ]]; then
                 if sudo -n systemctl restart "$SVC_NAME" 2>/dev/null; then
-                    echo -e "${BLUE}[RECOVERY]  Restarted critical service: $SVC_NAME${RESET}"
-                    echo "[$TIMESTAMP] [RECOVERY] Restarted critical service: $SVC_NAME" >> "$LOG_FILE"
+                    echo -e "${BLUE}[RECOVERY]  Restarted systemd service: $SVC_NAME${RESET}"
+                    echo "[$TIMESTAMP] [RECOVERY] Restarted systemd service: $SVC_NAME" >> "$LOG_FILE"
                 else
                     echo -e "${YELLOW}[RECOVERY]  Failed to restart $SVC_NAME (check sudoers/systemd)${RESET}"
-                    echo "[$TIMESTAMP] [RECOVERY] Failed to restart $SVC_NAME (requires passwordless sudo)" >> "$LOG_FILE"
+                    echo "[$TIMESTAMP] [RECOVERY] Failed to restart $SVC_NAME" >> "$LOG_FILE"
                 fi
             fi
         done
+
+        # Safe Auto-Restart 2: Local Managed Services (Portable / Demo-ready)
+        for LOCAL_SVC in "${LOCAL_SERVICES[@]}"; do
+            if [[ "$ARGS" == *"$LOCAL_SVC"* ]] && [ -f "$BASE_DIR/$LOCAL_SVC" ]; then
+                nohup python3 "$BASE_DIR/$LOCAL_SVC" --normal >/dev/null 2>&1 &
+                NEW_PID=$!
+                echo -e "${BLUE}[RECOVERY]  Auto-restarted local service: $LOCAL_SVC (New PID: $NEW_PID)${RESET}"
+                echo "[$TIMESTAMP] [RECOVERY] Auto-restarted local service: $LOCAL_SVC (New PID: $NEW_PID)" >> "$LOG_FILE"
+            fi
+        done
+
         echo "==================================================================" >> "$LOG_FILE"
 
     # 7. TIER 2: 60%–89% OR running from /tmp or /dev/shm -> YELLOW (Suspicious)
