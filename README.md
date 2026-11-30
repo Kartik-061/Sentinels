@@ -129,7 +129,7 @@ sentinels/
 ## Quick Start
 
 ```bash
-git clone [https://github.com/notproxyy/sentinels.git](https://github.com/notproxyy/sentinels.git)
+git clone https://github.com/notproxyy/sentinels.git
 cd sentinels
 chmod +x proc_mon.sh sentinel_daemon.sh install_service.sh critical_worker.py demo_attack.py
 
