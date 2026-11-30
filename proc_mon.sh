@@ -21,7 +21,7 @@ REPORT_FILE="$LOG_DIR/incident_reports.txt"
 MAX_LOG_BYTES=5242880        # 5 MB rotation threshold (audit.log & incident_reports.txt)
 HOT_THRESHOLD_SWEEPS=6       # Consecutive >=90% sweeps (~30s at 5s interval) before resource-only kill
 
-# --- CLI ARGUMENTS ---
+# --- CLI ARGUMENTS(In case user passes the process name by himself) ---
 ENFORCE=0
 QUIET=0
 TARGET_FILTER="ALL"
@@ -50,14 +50,14 @@ if ! flock -n 9; then
     exit 0
 fi
 
-# ANSI Terminal Colors (console only — never written to logs)
+# ANSI Terminal Colors (for console)
 WHITE="\e[1;37m"
 YELLOW="\e[1;33m"
 RED="\e[1;31m"
 BLUE="\e[1;34m"
 RESET="\e[0m"
 
-# --- PROTECTION GATES (ANCHORED & VERIFIED AGAINST /proc/<pid>/exe) ---
+# --- PROTECTION GATES (Proctects if some attacker changed the file name to something legitimate ) ---
 TRUSTED_BIN_PREFIX='^(/usr/bin/|/usr/sbin/|/bin/|/sbin/|/usr/lib/|/usr/libexec/|/lib/|/lib64/)'
 WL_BASE='systemd|systemd-.*|init|openrc|runit|runsvdir|s6-.*|sshd|cron|crond|anacron|dbus-daemon|dbus-broker|polkitd|udisksd|upowerd|elogind|udevd|agetty|NetworkManager|wpa_supplicant|iwd|dhcpcd|dhclient|connmand|avahi-daemon|bluetoothd|cupsd|pulseaudio|pipewire|pipewire-pulse|wireplumber|jackd|Xorg|Xwayland|wayland|gdm|gdm3|sddm|lightdm|gnome-shell|plasmashell|kwin_x11|kwin_wayland|xfwm4|xfce4-session|xfce4-panel|cinnamon|mate-session|marco|lxqt-session|openbox|i3|sway|Hyprland|waybar|polybar|picom|mutter|dockerd|containerd|podman|snapd|flatpak|packagekitd|ps|awk|gawk|mawk|grep|sleep|renice|stat|readlink|free|nproc|tr|tail|mv|cat|flock'
 WL_EXTRA=''
