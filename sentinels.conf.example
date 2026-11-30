@@ -25,4 +25,4 @@ EXTRA_TRUSTED_PATHS="/mnt/my_games/"
 # SYSTEMD_SERVICE="nginx"
 
 # Local Python script in the repo root respawned in --normal mode (repeatable):
-LOCAL_SERVICE="critical_worker.py"
+#LOCAL_SERVICE="critical_worker.py"
