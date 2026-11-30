@@ -4,8 +4,9 @@ After=network.target
 
 [Service]
 Type=simple
-User=proxyy
-ExecStart=/home/proxyy/programming/projects/sentinels/sentinel_daemon.sh
+User=__SENTINELS_USER__
+WorkingDirectory=__SENTINELS_DIR__
+ExecStart=/usr/bin/env bash __SENTINELS_DIR__/sentinel_daemon.sh
 Restart=always
 RestartSec=3
 

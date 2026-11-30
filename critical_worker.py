@@ -2,21 +2,21 @@
 """
 Simulated critical service for SENTINELS auto-recovery testing.
   --normal : Low-CPU healthy background worker
-  --rogue  : Simulates a runaway/hijacked process (100%% single-core CPU)
+  --rogue  : Simulates a runaway/hijacked process (100% single-core CPU)
 """
 import argparse
-import os
 import signal
 import sys
 import time
 
 
-def handle_sigterm(signum, frame):
+def handle_exit(signum, frame):
     sys.exit(0)
 
 
 def main():
-    signal.signal(signal.SIGTERM, handle_sigterm)
+    signal.signal(signal.SIGTERM, handle_exit)
+    signal.signal(signal.SIGINT, handle_exit)
 
     parser = argparse.ArgumentParser(description="SENTINELS Managed Worker")
     group = parser.add_mutually_exclusive_group()

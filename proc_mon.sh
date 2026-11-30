@@ -1,21 +1,33 @@
 #!/bin/bash
 
 # ==============================================================================
-# SENTINELS EDR - Core Behavioral Process Monitor & Self-Healing Engine
+# SENTINELS EDR - Portable, Distro-Adaptive Behavioral Monitor & Self-Healing Engine
 # ==============================================================================
 
-# --- CONFIGURATION ---
-BASE_DIR="$HOME/programming/projects/sentinels"
+# Force standard C locale so decimal numbers (CPU/MEM) parse cleanly worldwide
+export LC_ALL=C
+
+# --- DYNAMIC PATHS & SYSTEM DETECTION ---
+BASE_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 LOG_DIR="$BASE_DIR/logs"
 QUARANTINE_DIR="$BASE_DIR/quarantine"
-STATE_DIR="/dev/shm/sentinels_state"
+BASELINE_DIR="$BASE_DIR/.baselines"
+CONF_FILE="$BASE_DIR/sentinels.conf"
+
+# Per-user RAM-backed state dir (with /tmp fallback for minimal containers)
+USER_UID="${UID:-$(id -u)}"
+if [ -d "/dev/shm" ] && [ -w "/dev/shm" ]; then
+    STATE_DIR="/dev/shm/sentinels_state_${USER_UID}"
+else
+    STATE_DIR="/tmp/sentinels_state_${USER_UID}"
+fi
 
 AUDIT_LOG="$LOG_DIR/audit.log"
 REPORT_FILE="$LOG_DIR/incident_reports.txt"
-BASHRC_BAK="$BASE_DIR/.bashrc.sentinels.bak"
 
 TARGET_FILTER="${1:-ALL}"
-CORES=$(nproc)
+CORES=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)
+[ "$CORES" -lt 1 ] 2>/dev/null && CORES=1
 
 # ANSI Terminal Colors
 WHITE="\e[1;37m"
@@ -24,20 +36,49 @@ RED="\e[1;31m"
 BLUE="\e[1;34m"
 RESET="\e[0m"
 
-# Two-Layer Protection: Exact OS/Launcher Binaries & Trusted Game Paths
-WHITELIST="^(systemd|init|kthreadd|rcu_sched|migration|watchdog|sshd|cron|Xorg|wayland|gnome-shell|plasmashell|dbus-daemon|NetworkManager|pulseaudio|pipewire|proc_mon\.sh|sentinel_daemon\.sh|ps|awk|grep|sleep|renice|stat|readlink|steam|steamwebhelper|wine|wine64|wineserver|proton|lutris|heroic)$"
-TRUSTED_PATHS="(/Steam/|/steamapps/|/Games/|/lutris/|/heroic/)"
-PARENT_SAFE_BOUNDARY="^(systemd|init|sshd|gnome-shell|plasmashell|Xorg|wayland|bash|zsh|fish|tmux|screen|konsole|gnome-terminal-server|alacritty|kitty|xterm)$"
+# --- CROSS-DISTRO PROTECTION GATES ---
+# Covers systemd/OpenRC/runit/s6, GNOME/KDE/XFCE/Cinnamon/MATE/LXQt/i3/Sway/Hyprland,
+# PulseAudio/PipeWire, Docker/Podman/Snap/Flatpak, and common gaming launchers.
+WHITELIST="^(systemd|systemd-.*|init|openrc|runit|runsvdir|s6-.*|kthreadd|rcu_sched|migration|watchdog|sshd|cron|crond|anacron|dbus-daemon|dbus-broker|polkitd|udisksd|upowerd|elogind|udevd|agetty|NetworkManager|wpa_supplicant|iwd|dhcpcd|dhclient|connmand|avahi-daemon|bluetoothd|cupsd|pulseaudio|pipewire|pipewire-pulse|wireplumber|jackd|Xorg|Xwayland|wayland|gdm|gdm3|sddm|lightdm|gnome-shell|plasmashell|kwin_x11|kwin_wayland|xfwm4|xfce4-session|xfce4-panel|cinnamon|mate-session|marco|lxqt-session|openbox|i3|sway|Hyprland|waybar|polybar|picom|mutter|dockerd|containerd|podman|snapd|flatpak|packagekitd|proc_mon\.sh|sentinel_daemon\.sh|ps|awk|gawk|mawk|grep|sleep|renice|stat|readlink|free|nproc|tr|tail|mv|cat|steam|steamwebhelper|wine|wine64|wineserver|proton|lutris|heroic|gamemoded)$"
+
+TRUSTED_PATHS="(/Steam/|/steamapps/|/Games/|/lutris/|/heroic/|/snap/|/var/lib/flatpak/|/\.local/share/flatpak/|/\.local/share/Steam/)"
+
+# Safe user dot-directories excluded from A2:HiddenDir false positives
+SAFE_DOTDIRS="(/\.local/|/\.config/|/\.cache/|/\.vscode|/\.nvm/|/\.cargo/|/\.rustup/|/\.pyenv/|/\.conda/|/\.nix-profile/|/\.mozilla/|/\.steam/|/\.var/app/|/\.oh-my-zsh/|/\.gnupg/)"
+
+# Detect current user's login shell dynamically for parent-kill boundary
+USER_SHELL=$(basename "${SHELL:-bash}")
+PARENT_SAFE_BOUNDARY="^(systemd|init|sshd|gnome-shell|plasmashell|xfce4-session|cinnamon|mate-session|Xorg|wayland|bash|zsh|fish|sh|dash|ksh|${USER_SHELL}|tmux|screen|konsole|gnome-terminal-server|xfce4-terminal|mate-terminal|qterminal|tilix|terminator|alacritty|kitty|wezterm-gui|foot|ghostty|urxvt|xterm|st|code)$"
 
 # Optional Critical Services to Auto-Restart ("process_name:restart_command")
-CRITICAL_SERVICES=(
-    # Example: "nginx:sudo systemctl restart nginx"
-)
+CRITICAL_SERVICES=()
 
-mkdir -p "$LOG_DIR" "$QUARANTINE_DIR" "$STATE_DIR"
+# Load optional per-machine overrides (EXTRA_WHITELIST, EXTRA_TRUSTED_PATHS, CRITICAL_SERVICES)
+if [ -f "$CONF_FILE" ]; then
+    # shellcheck source=/dev/null
+    source "$CONF_FILE"
+    [ -n "$EXTRA_WHITELIST" ] && WHITELIST="${WHITELIST%\$}|${EXTRA_WHITELIST})$"
+    [ -n "$EXTRA_TRUSTED_PATHS" ] && TRUSTED_PATHS="${TRUSTED_PATHS%)}|${EXTRA_TRUSTED_PATHS})"
+fi
 
-# Create baseline .bashrc backup if missing (for D2 rollback)
-[ -f "$HOME/.bashrc" ] && [ ! -f "$BASHRC_BAK" ] && cp "$HOME/.bashrc" "$BASHRC_BAK" 2>/dev/null
+mkdir -p "$LOG_DIR" "$QUARANTINE_DIR" "$BASELINE_DIR" "$STATE_DIR"
+
+# Create baseline backups of whichever shell RC files exist on this system (for D2 rollback)
+for RC_FILE in ".bashrc" ".zshrc" ".profile"; do
+    if [ -f "$HOME/$RC_FILE" ] && [ ! -f "$BASELINE_DIR/${RC_FILE}.bak" ]; then
+        cp "$HOME/$RC_FILE" "$BASELINE_DIR/${RC_FILE}.bak" 2>/dev/null
+    fi
+done
+
+# Record ancestor PIDs of this script so SENTINELS never kills its own terminal/session
+ANCESTOR_PIDS=" $$ "
+_APID=$$
+_DEPTH=0
+while [ -n "$_APID" ] && [ "$_APID" -gt 1 ] && [ "$_DEPTH" -lt 10 ]; do
+    _APID=$(ps -p "$_APID" -o ppid= 2>/dev/null | tr -d ' ')
+    [ -n "$_APID" ] && ANCESTOR_PIDS+="${_APID} "
+    ((_DEPTH++))
+done
 
 # Clean stale PID state files from dead processes
 for f in "$STATE_DIR"/*; do
@@ -48,6 +89,10 @@ done
 
 # --- HELPER FUNCTIONS ---
 
+get_mem_snapshot() {
+    free -h 2>/dev/null || free -m 2>/dev/null || grep -E '^(MemTotal|MemFree|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo 2>/dev/null
+}
+
 neutralize_rogue_parents() {
     local CUR_PPID="$1"
     local KILLED_PARENTS=""
@@ -55,6 +100,8 @@ neutralize_rogue_parents() {
 
     while [ -n "$CUR_PPID" ] && [ "$CUR_PPID" -gt 1 ] && [ "$DEPTH" -lt 6 ]; do
         [ ! -d "/proc/$CUR_PPID" ] && break
+        [[ "$ANCESTOR_PIDS" == *" $CUR_PPID "* ]] && break
+
         local P_COMM P_ARGS NEXT_PPID
         P_COMM=$(ps -p "$CUR_PPID" -o comm= 2>/dev/null | tr -d ' ')
         P_ARGS=$(ps -p "$CUR_PPID" -o args= 2>/dev/null)
@@ -103,14 +150,16 @@ reverse_side_effects() {
         fi
     fi
 
-    # 3. Restore ~/.bashrc permissions & flag baseline diff (D2)
-    if [[ "$CODES" == *"D2"* ]] && [ -f "$HOME/.bashrc" ]; then
-        chmod 644 "$HOME/.bashrc" 2>/dev/null
-        if [ -f "$BASHRC_BAK" ] && ! cmp -s "$HOME/.bashrc" "$BASHRC_BAK"; then
-            ROLLBACK_SUMMARY+="Locked ~/.bashrc (644) — baseline diff detected against .bashrc.sentinels.bak; "
-        else
-            ROLLBACK_SUMMARY+="Locked ~/.bashrc permissions (644); "
-        fi
+    # 3. Restore shell RC permissions & flag baseline diff across bash/zsh/profile (D2)
+    if [[ "$CODES" == *"D2"* ]]; then
+        for RC_FILE in ".bashrc" ".zshrc" ".profile"; do
+            if [ -f "$HOME/$RC_FILE" ]; then
+                chmod 644 "$HOME/$RC_FILE" 2>/dev/null
+                if [ -f "$BASELINE_DIR/${RC_FILE}.bak" ] && ! cmp -s "$HOME/$RC_FILE" "$BASELINE_DIR/${RC_FILE}.bak"; then
+                    ROLLBACK_SUMMARY+="Locked ~/$RC_FILE (644) — baseline diff detected against .baselines/${RC_FILE}.bak; "
+                fi
+            fi
+        done
     fi
 
     [ -z "$ROLLBACK_SUMMARY" ] && ROLLBACK_SUMMARY="No reversible disk artifacts found (memory-only termination)."
@@ -120,7 +169,8 @@ write_user_report() {
     local TS="$1" PID="$2" USER="$3" COMM="$4" ARGS="$5" SCORE="$6" CODES="$7" CONTAIN="$8" ROLLBACK="$9" MANUAL="${10}"
     local INC_ID="INC-$(date '+%Y%m%d-%H%M%S')-$PID"
     local MEM_INFO
-    MEM_INFO=$(free -h | awk '/^Mem:/ {print $3 " / " $2}')
+    MEM_INFO=$(free -h 2>/dev/null | awk '/^Mem:/ {print $3 " / " $2}')
+    [ -z "$MEM_INFO" ] && MEM_INFO="Unavailable"
 
     {
         echo "========================================================================"
@@ -148,17 +198,18 @@ write_user_report() {
         echo ""
     } >> "$REPORT_FILE"
 
-    command -v notify-send >/dev/null 2>&1 && \
-        notify-send -u critical "SENTINELS EDR Alert ($INC_ID)" "Blocked $COMM (Risk: $SCORE/100). Incident report saved."
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v notify-send >/dev/null 2>&1; then
+        notify-send -u critical "SENTINELS EDR Alert ($INC_ID)" "Blocked $COMM (Risk: $SCORE/100). Incident report saved." 2>/dev/null
+    fi
 }
 
 # --- MAIN SWEEP ---
 
-echo -e "${BLUE}[SENTINELS] Sweep Started at $(date '+%Y-%m-%d %H:%M:%S') | Mode: $TARGET_FILTER | Cores: $CORES${RESET}"
+echo -e "${BLUE}[SENTINELS] Sweep Started at $(date '+%Y-%m-%d %H:%M:%S') | Mode: $TARGET_FILTER | Cores: $CORES | Dir: $BASE_DIR${RESET}"
 
 ps -eo pid,ppid,user,%cpu,%mem,comm,args --no-headers | while read -r PID PPID USER CPU_RAW MEM_RAW COMM ARGS; do
-    # 1. Skip self and genuine kernel threads (verify no /proc/$PID/exe exists)
-    [ "$PID" -eq "$$" ] && continue
+    # 1. Skip self, own ancestor chain, and genuine kernel threads (no /proc/$PID/exe)
+    [[ "$ANCESTOR_PIDS" == *" $PID "* ]] && continue
     EXE_LINK=$(readlink "/proc/$PID/exe" 2>/dev/null)
     if [[ "$COMM" == \[* ]] && [ -z "$EXE_LINK" ]; then
         continue
@@ -170,8 +221,8 @@ ps -eo pid,ppid,user,%cpu,%mem,comm,args --no-headers | while read -r PID PPID U
     fi
 
     # 3. Normalize CPU across cores & convert MEM to integer
-    CPU=$(awk "BEGIN {print int($CPU_RAW / $CORES)}")
-    MEM=$(awk "BEGIN {print int($MEM_RAW)}")
+    CPU=$(awk -v c="$CPU_RAW" -v n="$CORES" 'BEGIN {print int(c / n)}')
+    MEM=$(awk -v m="$MEM_RAW" 'BEGIN {print int(m)}')
 
     # 4. Two-Layer Protection Gate -> SCORE 0 (WHITE)
     if [[ "$COMM" =~ $WHITELIST ]] || [[ "$ARGS" =~ $TRUSTED_PATHS ]]; then
@@ -186,14 +237,13 @@ ps -eo pid,ppid,user,%cpu,%mem,comm,args --no-headers | while read -r PID PPID U
     CODES=""
     MANUAL_NOTE="No further user action required."
 
-    # Read open file descriptors once for /proc/$PID checks
     FD_TARGETS=$(ls -l "/proc/$PID/fd" 2>/dev/null)
 
     # --- CATEGORY A: Execution & Evasion ---
     if [[ "$ARGS" =~ (/tmp/|/var/tmp/|/dev/shm/) ]] || [[ "$EXE_LINK" =~ ^(/tmp/|/var/tmp/|/dev/shm/) ]]; then
         SCORE=$((SCORE + 40)); CODES+="A1:TempExec "
     fi
-    if [[ "$ARGS" =~ /\.[a-zA-Z0-9_-]+/ ]]; then
+    if [[ "$ARGS" =~ /\.[a-zA-Z0-9_-]+/ ]] && [[ ! "$ARGS" =~ $SAFE_DOTDIRS ]]; then
         SCORE=$((SCORE + 25)); CODES+="A2:HiddenDir "
     fi
     if [[ "$EXE_LINK" == *"(deleted)"* ]]; then
@@ -238,12 +288,12 @@ ps -eo pid,ppid,user,%cpu,%mem,comm,args --no-headers | while read -r PID PPID U
     fi
 
     # --- CATEGORY D: Persistence & PrivEsc ---
-    if [ "$PPID" -eq 1 ] && [ "$USER" != "root" ] && [[ ! "$EXE_LINK" =~ ^(/usr/|/bin/|/sbin/|/lib/) ]]; then
+    if [ "$PPID" -eq 1 ] && [ "$USER" != "root" ] && [[ ! "$EXE_LINK" =~ ^(/usr/|/bin/|/sbin/|/lib/|/snap/|/nix/store/) ]]; then
         SCORE=$((SCORE + 15)); CODES+="D1:OrphanBgProc "
     fi
-    if [[ "$ARGS" =~ (crontab|systemctl[[:space:]]+enable|\.bashrc|\.profile) ]]; then
+    if [[ "$ARGS" =~ (crontab|systemctl[[:space:]]+enable|\.bashrc|\.zshrc|\.profile) ]]; then
         SCORE=$((SCORE + 30)); CODES+="D2:PersistenceTamper "
-        MANUAL_NOTE="Inspect ~/.bashrc and user crontab for unauthorized startup entries."
+        MANUAL_NOTE="Inspect shell RC files (~/.bashrc, ~/.zshrc) and user crontab for unauthorized startup entries."
     fi
     if [[ "$ARGS" =~ (perm[[:space:]]+-4000|perm[[:space:]]+/4000|linpeas|sudo[[:space:]]+-l|chmod[[:space:]]+\+s) ]]; then
         SCORE=$((SCORE + 45)); CODES+="D3:PrivEscProbe "
@@ -262,7 +312,7 @@ ps -eo pid,ppid,user,%cpu,%mem,comm,args --no-headers | while read -r PID PPID U
     fi
 
     # ==========================================================================
-    # 6. MULTI-SWEEP STATE MEMORY (/dev/shm/sentinels_state)
+    # 6. MULTI-SWEEP STATE MEMORY
     # ==========================================================================
     STATE_FILE="$STATE_DIR/$PID"
     PREV_TIER="NORMAL"
@@ -271,10 +321,10 @@ ps -eo pid,ppid,user,%cpu,%mem,comm,args --no-headers | while read -r PID PPID U
     THROTTLED=0
 
     if [ -f "$STATE_FILE" ]; then
+        # shellcheck source=/dev/null
         source "$STATE_FILE"
     fi
 
-    # Escalate persistent Yellow processes stuck for 3+ consecutive sweeps
     if [ "$SCORE" -ge 40 ] && [ "$SCORE" -lt 90 ]; then
         ((SUS_STREAK++))
         CLEAN_STREAK=0
@@ -287,7 +337,6 @@ ps -eo pid,ppid,user,%cpu,%mem,comm,args --no-headers | while read -r PID PPID U
         ((CLEAN_STREAK++))
     fi
 
-    # Cap total risk score at 100
     [ "$SCORE" -gt 100 ] && SCORE=100
     [ -z "$CODES" ] && CODES="None"
 
@@ -308,13 +357,12 @@ ps -eo pid,ppid,user,%cpu,%mem,comm,args --no-headers | while read -r PID PPID U
             echo "Tags:     $CODES"
             echo "Command:  $ARGS"
             echo "--- HARDWARE & MEMORY SNAPSHOT ---"
-            free -h
+            get_mem_snapshot
             echo "--- TOP 5 RESOURCE CONSUMERS ---"
             ps -eo pid,user,comm,%mem,%cpu --sort=-%cpu | head -n 6
             echo "--- AUTOMATED INTERVENTION & ROLLBACK ---"
         } >> "$AUDIT_LOG"
 
-        # Terminate child process
         kill -15 "$PID" 2>/dev/null
         sleep 2
         if kill -0 "$PID" 2>/dev/null; then
@@ -324,7 +372,6 @@ ps -eo pid,ppid,user,%cpu,%mem,comm,args --no-headers | while read -r PID PPID U
             KILL_MSG="Gracefully terminated child $COMM (PID $PID)"
         fi
 
-        # Trace & terminate un-whitelisted rogue parent processes
         PARENTS_KILLED=$(neutralize_rogue_parents "$PPID")
         if [ -n "$PARENTS_KILLED" ]; then
             KILL_MSG+="; terminated rogue parent(s): $PARENTS_KILLED"
@@ -332,11 +379,9 @@ ps -eo pid,ppid,user,%cpu,%mem,comm,args --no-headers | while read -r PID PPID U
         fi
         echo "[$TIMESTAMP] [INTERVENE] $KILL_MSG" >> "$AUDIT_LOG"
 
-        # Execute reversible rollback & quarantine
         reverse_side_effects "$ARGS" "$CODES"
         echo "[$TIMESTAMP] [ROLLBACK]  $ROLLBACK_SUMMARY" >> "$AUDIT_LOG"
 
-        # Restart if registered in CRITICAL_SERVICES
         for ENTRY in "${CRITICAL_SERVICES[@]}"; do
             SVC_NAME="${ENTRY%%:*}"
             SVC_CMD="${ENTRY#*:}"
@@ -348,7 +393,6 @@ ps -eo pid,ppid,user,%cpu,%mem,comm,args --no-headers | while read -r PID PPID U
         done
         echo "==================================================================" >> "$AUDIT_LOG"
 
-        # Generate Plain-English User Incident Report
         write_user_report "$TIMESTAMP" "$PID" "$USER" "$COMM" "$ARGS" "$SCORE" "$CODES" "$KILL_MSG" "$ROLLBACK_SUMMARY" "$MANUAL_NOTE"
         rm -f "$STATE_FILE"
 

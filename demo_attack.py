@@ -7,27 +7,55 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WORKER_PATH = os.path.join(BASE_DIR, "critical_worker.py")
-TMP_PAYLOAD = "/tmp/sentinel_dropper"
+TMP_DIR = "/tmp" if (os.path.isdir("/tmp") and os.access("/tmp", os.W_OK)) else tempfile.gettempdir()
+TMP_PAYLOAD = os.path.join(TMP_DIR, "sentinel_dropper")
+
+
+def prepare_tmp_payload():
+    """Create an executable /tmp payload that works across all Linux distros (including BusyBox/NixOS)."""
+    if os.path.lexists(TMP_PAYLOAD):
+        try:
+            os.unlink(TMP_PAYLOAD)
+        except OSError:
+            pass
+
+    sleep_bin = shutil.which("sleep")
+    real_sleep = os.path.realpath(sleep_bin) if sleep_bin else ""
+
+    # Copy native sleep binary unless it is missing or a BusyBox multicall binary
+    if sleep_bin and "busybox" not in os.path.basename(real_sleep).lower():
+        try:
+            shutil.copy2(sleep_bin, TMP_PAYLOAD)
+            os.chmod(TMP_PAYLOAD, 0o755)
+            return [TMP_PAYLOAD, "30"]
+        except OSError:
+            pass
+
+    # Universal fallback script if /bin/sleep is unavailable, BusyBox, or busy
+    with open(TMP_PAYLOAD, "w", encoding="utf-8") as f:
+        f.write(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
+    os.chmod(TMP_PAYLOAD, 0o755)
+    return [TMP_PAYLOAD]
 
 
 def launch_tmp_threat():
     """Tier 2 (Yellow): Suspicious binary executing from /tmp."""
-    shutil.copy("/bin/sleep", TMP_PAYLOAD)
-    os.chmod(TMP_PAYLOAD, 0o755)
+    cmd = prepare_tmp_payload()
     proc = subprocess.Popen(
-        [TMP_PAYLOAD, "30"],
+        cmd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     )
-    print(f"[DEMO] Launched Tier 2 (/tmp execution)    -> PID {proc.pid} ({TMP_PAYLOAD} 30)")
+    print(f"[DEMO] Launched Tier 2 (/tmp execution)    -> PID {proc.pid} ({' '.join(cmd)})")
 
 
 def launch_cpu_spike():
-    """Tier 3 & 4 (Red + Blue): Unmanaged rogue process burning 100%% CPU."""
+    """Tier 3 & 4 (Red + Blue): Unmanaged rogue process burning 100% CPU."""
     proc = subprocess.Popen(
         [sys.executable, "-c", "while True: pass"],
         stdout=subprocess.DEVNULL,
@@ -76,4 +104,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
