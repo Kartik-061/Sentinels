@@ -163,8 +163,8 @@ sudo ./install_service.sh
 
 ## Contributors
 
-* **Kartikya Motwani** (`Kartik-061`)
-* **Vaibhav Rawat** (`notproxyy`)
-* **Pratyaksh Mishra** (`drath1400`)
+* **Kartikya Motwani** (@Kartik-061)
+* **Vaibhav Rawat** (@notproxyy)
+* **Pratyaksh Mishra** (@drath1400)
 
 *School of Computer Science Engineering & Technology, Bennett University — CSET-213 (Linux & Shell Programming)*
