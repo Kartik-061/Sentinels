@@ -160,7 +160,6 @@ sudo ./install_service.sh
 
 ---
 
-## Contributors
 
 ## Contributors
 
