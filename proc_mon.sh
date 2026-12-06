@@ -112,7 +112,8 @@ _DEPTH=0
 while [ -n "$_APID" ] && [ "$_APID" -gt 1 ] && [ "$_DEPTH" -lt 12 ]; do
     if { read -r _s < "/proc/$_APID/stat"; } 2>/dev/null; then
         _s=${_s##*) }
-        set -- $_s
+        # shellcheck disable=SC2086
+        set -- $s
         _APID="$2"
         [ -n "$_APID" ] && ANCESTOR_PIDS+="${_APID} "
     else
@@ -202,6 +203,7 @@ verify_pid_starttime() {
     local pid="$1" expected_start="$2" s
     { read -r s < "/proc/$pid/stat"; } 2>/dev/null || return 1
     s=${s##*) }
+    # shellcheck disable=SC2086
     set -- $s
     [ "${20}" = "$expected_start" ]
 }
@@ -215,6 +217,7 @@ trace_parent_chain() {
         chain+="${pcomm}(PID:${cur}) <- "
         { read -r s < "/proc/$cur/stat"; } 2>/dev/null || break
         s=${s##*) }
+        # shellcheck disable=SC2086
         set -- $s
         cur="$2"
         ((depth++))
@@ -230,7 +233,8 @@ reverse_side_effects() {
         local BIN_PATH="${EXE_PATH% (deleted)}"
         [ -z "$BIN_PATH" ] && BIN_PATH="${ARGS%% *}"
         if [ -f "$BIN_PATH" ] && [[ "$BIN_PATH" == /tmp/* || "$BIN_PATH" == /var/tmp/* || "$BIN_PATH" == /dev/shm/* ]]; then
-            local SAFE_NAME="$(date +%s)_$(basename -- "$BIN_PATH")"
+            local SAFE_NAME
+            SAFE_NAME="$(date +%s)_$(basename -- "$BIN_PATH")"
             if [ "$ENFORCE" -eq 1 ]; then
                 mv -- "$BIN_PATH" "$QUARANTINE_DIR/$SAFE_NAME" 2>/dev/null
                 chmod 000 "$QUARANTINE_DIR/$SAFE_NAME" 2>/dev/null
@@ -254,7 +258,8 @@ reverse_side_effects() {
 
 write_user_report() {
     local TS="$1" PID="$2" USER="$3" COMM="$4" ARGS="$5" SCORE="$6" CODES="$7" CONTAIN="$8" ROLLBACK="$9" MANUAL="${10}" PARENTS="${11}"
-    local INC_ID="INC-$(date '+%Y%m%d-%H%M%S')-$PID"
+    local INC_ID
+    INC_ID="INC-$(date '+%Y%m%d-%H%M%S')-$PID"
     local MODE_LABEL="DRY-RUN"
     [ "$ENFORCE" -eq 1 ] && MODE_LABEL="ENFORCE"
 
@@ -299,6 +304,7 @@ for pdir in /proc/[0-9]*; do
     pid=${pdir#/proc/}
     if { read -r s < "$pdir/stat"; } 2>/dev/null; then
         s=${s##*) }
+        # shellcheck disable=SC2086
         set -- $s
         TICKS1[$pid]=$(( ${12} + ${13} ))
         START1[$pid]=${20}
@@ -316,6 +322,7 @@ for pdir in /proc/[0-9]*; do
     pid=${pdir#/proc/}
     if { read -r s < "$pdir/stat"; } 2>/dev/null; then
         s=${s##*) }
+        # shellcheck disable=SC2086
         set -- $s
         PPID2[$pid]="$2"
         TICKS2[$pid]=$(( ${12} + ${13} ))

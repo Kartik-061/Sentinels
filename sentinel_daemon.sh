@@ -32,7 +32,7 @@ run_loop() {
     trap 'echo "[SENTINELS] Daemon stopped at $(date "+%Y-%m-%d %H:%M:%S")" >> "$DAEMON_LOG"; exit 0' SIGINT SIGTERM
     while true; do
         rotate_if_large "$DAEMON_LOG"
-        "$PROC_MON" --quiet $ENFORCE_FLAG 2>&1 | strip_ansi >> "$DAEMON_LOG"
+        "$PROC_MON" --quiet ${ENFORCE_FLAG:+"$ENFORCE_FLAG"} 2>&1 | strip_ansi >> "$DAEMON_LOG"
         sleep "$INTERVAL"
     done
 }
