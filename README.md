@@ -4,6 +4,8 @@
 
 SENTINELS is a lightweight, native Linux Endpoint Detection and Response (EDR) system built in Bash using `/proc` kernel telemetry and standard OS utilities (`stat`, `readlink`, `ps`, `free`, `renice`, `kill`, `flock`, `sha256sum`, `cron`, `systemd`) for **Linux & Shell Programming (CSET-213)**. It samples real-time single-core process load and behavioral indicators, computes a cumulative risk score (0–100) across the A1–E3 threat matrix, monitors persistence files via SHA-256 hashing, logs forensic snapshots, and executes graduated containment and service recovery.
 
+[![ShellCheck](https://github.com/Kartik-061/Sentinels/actions/workflows/shellcheck.yml/badge.svg)](https://github.com/Kartik-061/Sentinels/actions/workflows/shellcheck.yml)
+
 > **Safety & Scope:** SENTINELS runs in **dry-run mode by default** (logging detections without modifying or killing processes). Pass `--enforce` to enable `renice`, `SIGTERM`/`SIGKILL`, quarantine, and auto-recovery. When run as an unprivileged user (`EUID != 0`), it strictly filters to processes owned by that UID (`OWNER_UID == EUID`).
 
 ---
