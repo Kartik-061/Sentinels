@@ -154,6 +154,13 @@ chmod +x proc_mon.sh sentinel_daemon.sh install_service.sh critical_worker.py de
 sudo ./install_service.sh
 ```
 
+## Limitations
+- Run and tested as an unprivileged user only.
+- Risk weights were tuned on demo scenarios.
+- Not tested against real malware.
+- Only a limited check against normal workloads.
+- Use --enforce only inside a VM.
+
 ---
 
 ## Future Work
